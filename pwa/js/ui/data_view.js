@@ -14,6 +14,7 @@ import {
   restoreMasterBackupText,
   triggerJsonDownload,
 } from "../backup.js";
+import { renderTargetEditorSection } from "./target_editor_view.js";
 
 function escapeHtml(value) {
   return String(value)
@@ -33,7 +34,7 @@ function formatTimestamp(isoString) {
 
 export function renderDataView(
   container,
-  { garments, mediaCount, meta, dbApi, actions },
+  { garments, targetProfile = null, mediaCount, meta, demoModeActive = false, dbApi, actions },
 ) {
   let feedback = null;
 
@@ -140,7 +141,46 @@ export function renderDataView(
           Възстанови от Backup JSON
         </label>
       </section>
+
+      <div id="target-editor-mount"></div>
+
+      <section class="card action-stack">
+        <div class="section-header" style="margin-bottom: 0;">
+          <div>
+            <h2 class="section-title">Демо режим (100% офлайн)</h2>
+            <p class="section-hint">
+              ${
+                demoModeActive
+                  ? "В момента разглеждаш 16 примерни дрехи. Изчисти ги с 1 тап, за да импортираш реалния си гардероб."
+                  : "Зареди реалистичен примерен гардероб (16 дрехи + пране + бюджет + Dust Detector), за да тестваш всички функции веднага."
+              }
+            </p>
+          </div>
+          <span class="pill ${demoModeActive ? "pill-surplus" : "pill-neutral"}">
+            ${demoModeActive ? "Активен" : "Изключен"}
+          </span>
+        </div>
+
+        ${
+          demoModeActive
+            ? `
+              <button id="data-clear-demo-btn" type="button" class="btn btn-danger btn-full">
+                Изчисти Демо данните
+              </button>
+            `
+            : `
+              <button id="data-load-demo-btn" type="button" class="btn btn-blue btn-full">
+                Зареди Демо гардероб (16 дрехи)
+              </button>
+            `
+        }
+      </section>
     `;
+
+    const targetEditorMount = container.querySelector("#target-editor-mount");
+    if (targetEditorMount && targetProfile) {
+      renderTargetEditorSection(targetEditorMount, { targetProfile, dbApi, actions });
+    }
 
     wireEvents();
   };
@@ -271,6 +311,20 @@ export function renderDataView(
           actions.showToast(`Restore отхвърлен: ${err.message}`, "error");
           paint();
         }
+      });
+    }
+
+    const loadDemoBtn = container.querySelector("#data-load-demo-btn");
+    if (loadDemoBtn && typeof actions.startDemoMode === "function") {
+      loadDemoBtn.addEventListener("click", () => {
+        actions.startDemoMode();
+      });
+    }
+
+    const clearDemoBtn = container.querySelector("#data-clear-demo-btn");
+    if (clearDemoBtn && typeof actions.clearDemoMode === "function") {
+      clearDemoBtn.addEventListener("click", () => {
+        actions.clearDemoMode();
       });
     }
   };

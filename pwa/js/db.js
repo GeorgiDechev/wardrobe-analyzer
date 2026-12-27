@@ -153,6 +153,13 @@ export async function setMeta(key, value) {
   await awaitTransaction(tx, `Writing meta key "${key}"`);
 }
 
+export async function deleteMeta(key) {
+  const db = await openDatabase();
+  const tx = db.transaction(["meta"], "readwrite");
+  tx.objectStore("meta").delete(key);
+  await awaitTransaction(tx, `Deleting meta key "${key}"`);
+}
+
 export async function getAllMeta() {
   const db = await openDatabase();
   const tx = db.transaction(["meta"], "readonly");
@@ -172,6 +179,12 @@ export async function getTargetProfile() {
   const fallback = cloneDefaultTargetProfile();
   await setMeta("target_profile", fallback);
   return fallback;
+}
+
+export async function setTargetProfile(targetProfile) {
+  const validated = validateTargetProfile(targetProfile);
+  await setMeta("target_profile", validated);
+  return validated;
 }
 
 /**
@@ -312,12 +325,28 @@ export async function getMediaCount() {
   return wrapRequest(tx.objectStore("media").count(), "Counting stored WebP media");
 }
 
+export async function clearGarments() {
+  const db = await openDatabase();
+  const tx = db.transaction(["garments"], "readwrite");
+  tx.objectStore("garments").clear();
+  await awaitTransaction(tx, "Clearing all garments");
+}
+
+export async function clearMedia() {
+  const db = await openDatabase();
+  const tx = db.transaction(["media"], "readwrite");
+  tx.objectStore("media").clear();
+  await awaitTransaction(tx, "Clearing all WebP media");
+}
+
 export const dbApi = Object.freeze({
   openDatabase,
   getMeta,
   setMeta,
+  deleteMeta,
   getAllMeta,
   getTargetProfile,
+  setTargetProfile,
   getAllGarments,
   getGarmentById,
   getGarmentBySha256,
@@ -327,4 +356,6 @@ export const dbApi = Object.freeze({
   putMediaBatch,
   getMediaBlob,
   getMediaCount,
+  clearGarments,
+  clearMedia,
 });

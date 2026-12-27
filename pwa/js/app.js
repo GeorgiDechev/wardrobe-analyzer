@@ -5,11 +5,25 @@
  *   - Registers the offline-first Service Worker
  */
 
+import { exportMasterBackup, triggerJsonDownload } from "./backup.js";
 import { dbApi } from "./db.js";
+import {
+  DEMO_MODE_META_KEY,
+  canLoadDemoSafely,
+  clearDemoData,
+  loadDemoMode,
+} from "./demo_mode.js";
 import { calculateWardrobeEconomics } from "./economics.js";
 import { analyzeWardrobe, formatEur } from "./engine.js";
+import { calculateWardrobeHealthScore } from "./health_score.js";
 import { LAUNDRY_META_KEY, normalizeLaundryState, pruneLaundryState } from "./laundry.js";
 import { SAVED_OUTFITS_META_KEY } from "./outfit_advisor.js";
+import {
+  SAVINGS_BUDGET_META_KEY,
+  calculateYearFinancialSummary,
+  createEmptySavingsBudgetState,
+  normalizeSavingsBudgetState,
+} from "./savings_budget.js";
 import { utcNowIso } from "./schema.js";
 import { renderCaptureView } from "./ui/capture_view.js";
 import { renderDataView } from "./ui/data_view.js";
@@ -51,10 +65,14 @@ const state = {
   targetProfile: null,
   mediaCount: 0,
   meta: {},
+  demoModeActive: false,
   laundry: { items: {} },
   savedOutfits: [],
+  savingsBudget: createEmptySavingsBudgetState(),
+  yearSummary: null,
   analysis: null,
   economics: null,
+  healthScore: null,
   filters: { ...DEFAULT_FILTERS },
   capturePrefill: null,
 };
@@ -65,6 +83,8 @@ let toastTimer = null;
 const viewRoot = document.getElementById("view-root");
 const modalRoot = document.getElementById("modal-root");
 const toastEl = document.getElementById("global-toast");
+const demoBannerEl = document.getElementById("demo-mode-banner");
+const demoBannerClearBtn = document.getElementById("demo-banner-clear-btn");
 const headerSubtitleEl = document.getElementById("header-subtitle");
 const offlineBadgeEl = document.getElementById("offline-badge");
 const navButtons = Array.from(document.querySelectorAll(".nav-btn"));
@@ -146,6 +166,92 @@ function updateHeaderSummary() {
   headerSubtitleEl.textContent = `Активни: ${kpi.active_items} • Пазар: ${formatEur(kpi.total_shopping_budget_eur)}`;
 }
 
+function updateDemoBanner() {
+  if (!demoBannerEl) return;
+  demoBannerEl.classList.toggle("hidden", !state.demoModeActive);
+}
+
+function openDemoConfirmModal(safetyReason) {
+  if (!modalRoot) return;
+  modalRoot.innerHTML = "";
+  const sheet = document.createElement("div");
+  sheet.className = "modal-sheet";
+
+  const header = document.createElement("div");
+  header.className = "modal-header";
+  const title = document.createElement("h2");
+  title.id = "modal-title";
+  title.className = "section-title text-surplus";
+  title.textContent = "Внимание: ще замениш реални данни";
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "btn";
+  closeBtn.textContent = "Затвори";
+  header.appendChild(title);
+  header.appendChild(closeBtn);
+
+  const warningBox = document.createElement("div");
+  warningBox.className = "status-banner err";
+  warningBox.textContent = safetyReason;
+
+  const backupBtn = document.createElement("button");
+  backupBtn.type = "button";
+  backupBtn.className = "btn btn-blue btn-full";
+  backupBtn.textContent = "Първо свали Master Backup (JSON)";
+
+  const confirmBtn = document.createElement("button");
+  confirmBtn.type = "button";
+  confirmBtn.className = "btn btn-danger btn-full";
+  confirmBtn.textContent = "Потвърди и зареди Демо гардероб (16 дрехи)";
+
+  const cancelBtn = document.createElement("button");
+  cancelBtn.type = "button";
+  cancelBtn.className = "btn btn-full";
+  cancelBtn.textContent = "Отказ";
+
+  const closeModal = () => {
+    modalRoot.classList.add("hidden");
+    modalRoot.innerHTML = "";
+  };
+
+  closeBtn.addEventListener("click", closeModal);
+  cancelBtn.addEventListener("click", closeModal);
+
+  backupBtn.addEventListener("click", async () => {
+    try {
+      const result = await exportMasterBackup(dbApi);
+      triggerJsonDownload(result.filename, result.jsonText);
+      showToast(`Свален Master Backup: ${result.filename}`, "success");
+    } catch (err) {
+      showToast(`Грешка при бекъп: ${err.message}`, "error");
+    }
+  });
+
+  confirmBtn.addEventListener("click", async () => {
+    confirmBtn.disabled = true;
+    try {
+      const summary = await loadDemoMode(dbApi, { force: true });
+      closeModal();
+      await reloadData({
+        toast: `Зареден Демо гардероб (${summary.garmentCount} дрехи).`,
+        toastType: "success",
+        switchToTab: "matrix",
+      });
+    } catch (err) {
+      confirmBtn.disabled = false;
+      showToast(`Грешка при зареждане на Демо режим: ${err.message}`, "error");
+    }
+  });
+
+  sheet.appendChild(header);
+  sheet.appendChild(warningBox);
+  sheet.appendChild(backupBtn);
+  sheet.appendChild(confirmBtn);
+  sheet.appendChild(cancelBtn);
+  modalRoot.appendChild(sheet);
+  modalRoot.classList.remove("hidden");
+}
+
 function renderActiveView({ preserveFocusId = null } = {}) {
   if (typeof activeViewCleanup === "function") {
     activeViewCleanup();
@@ -154,14 +260,21 @@ function renderActiveView({ preserveFocusId = null } = {}) {
 
   updateNavActiveState();
   updateHeaderSummary();
+  updateDemoBanner();
 
   if (state.activeTab === "matrix") {
     activeViewCleanup = renderMatrixView(viewRoot, {
       analysis: state.analysis,
       economics: state.economics,
+      healthScore: state.healthScore,
+      yearSummary: state.yearSummary,
+      savingsBudget: state.savingsBudget,
+      garments: state.garments,
       targetProfile: state.targetProfile,
+      demoModeActive: state.demoModeActive,
       subView: state.matrixSubView,
       dbApi,
+      modalRoot,
       actions,
     });
   } else if (state.activeTab === "shopping") {
@@ -169,6 +282,8 @@ function renderActiveView({ preserveFocusId = null } = {}) {
       analysis: state.analysis,
       garments: state.garments,
       targetProfile: state.targetProfile,
+      savingsBudget: state.savingsBudget,
+      yearSummary: state.yearSummary,
       subView: state.shoppingSubView,
       antiImpulseDraft: state.antiImpulseDraft,
       dbApi,
@@ -196,8 +311,10 @@ function renderActiveView({ preserveFocusId = null } = {}) {
   } else if (state.activeTab === "data") {
     activeViewCleanup = renderDataView(viewRoot, {
       garments: state.garments,
+      targetProfile: state.targetProfile,
       mediaCount: state.mediaCount,
       meta: state.meta,
+      demoModeActive: state.demoModeActive,
       dbApi,
       actions,
     });
@@ -227,17 +344,23 @@ async function syncDataInBackground() {
     dbApi.getAllMeta(),
   ]);
 
+  const nowIso = utcNowIso();
   state.garments = garments;
   state.targetProfile = targetProfile;
   state.mediaCount = mediaCount;
   state.meta = meta;
+  state.demoModeActive = Boolean(meta[DEMO_MODE_META_KEY]);
   state.laundry = pruneLaundryState(normalizeLaundryState(meta[LAUNDRY_META_KEY]), garments);
   state.savedOutfits = Array.isArray(meta[SAVED_OUTFITS_META_KEY])
     ? meta[SAVED_OUTFITS_META_KEY]
     : [];
+  state.savingsBudget = normalizeSavingsBudgetState(meta[SAVINGS_BUDGET_META_KEY]);
   state.analysis = analyzeWardrobe(garments, targetProfile);
-  state.economics = calculateWardrobeEconomics(garments, utcNowIso());
+  state.economics = calculateWardrobeEconomics(garments, nowIso);
+  state.healthScore = calculateWardrobeHealthScore(garments, targetProfile, state.economics, nowIso);
+  state.yearSummary = calculateYearFinancialSummary(garments, state.savingsBudget, nowIso);
   updateHeaderSummary();
+  updateDemoBanner();
 }
 
 async function reloadData({
@@ -281,6 +404,54 @@ const actions = {
       state.inventorySubView = "inventory";
     }
     renderActiveView();
+  },
+  navigateToTarget(tabName, subView = null) {
+    if (tabName !== "capture") {
+      state.capturePrefill = null;
+    }
+    if (tabName === "matrix" && subView) {
+      state.matrixSubView = subView === "economics" ? "economics" : "gap";
+    } else if (tabName === "shopping" && subView) {
+      state.shoppingSubView = subView === "anti_impulse" ? "anti_impulse" : "list";
+    } else if (tabName === "inventory" && subView) {
+      if (subView === "packing" || subView === "outfits") {
+        state.inventorySubView = subView;
+      } else {
+        state.inventorySubView = "inventory";
+      }
+    }
+    state.activeTab = tabName;
+    renderActiveView();
+    window.scrollTo({ top: 0, behavior: "instant" });
+  },
+  async startDemoMode() {
+    const safety = canLoadDemoSafely(state.garments, state.demoModeActive);
+    if (safety.requiresConfirmation || !safety.allowed) {
+      openDemoConfirmModal(safety.reason);
+      return;
+    }
+    try {
+      const summary = await loadDemoMode(dbApi, { force: false });
+      await reloadData({
+        toast: `Зареден Демо гардероб (${summary.garmentCount} дрехи).`,
+        toastType: "success",
+        switchToTab: "matrix",
+      });
+    } catch (err) {
+      showToast(`Грешка при зареждане на Демо режим: ${err.message}`, "error");
+    }
+  },
+  async clearDemoMode() {
+    try {
+      await clearDemoData(dbApi);
+      await reloadData({
+        toast: "Демо данните са изчистени. Базата е готова за твоя реален гардероб.",
+        toastType: "info",
+        switchToTab: "matrix",
+      });
+    } catch (err) {
+      showToast(`Грешка при изчистване на Демо режим: ${err.message}`, "error");
+    }
   },
   updateOutfitDraft(patch) {
     state.outfitDraft = { ...state.outfitDraft, ...patch };
@@ -381,6 +552,12 @@ async function bootstrap() {
       if (targetTab) {
         actions.switchTab(targetTab);
       }
+    });
+  }
+
+  if (demoBannerClearBtn) {
+    demoBannerClearBtn.addEventListener("click", () => {
+      actions.clearDemoMode();
     });
   }
 

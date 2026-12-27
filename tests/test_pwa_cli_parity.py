@@ -26,6 +26,7 @@ DEFAULT_TARGET_PROFILE = REPO_ROOT / "config" / "target_profile.json"
 PWA_CRYPTO_JS = REPO_ROOT / "pwa" / "js" / "crypto.js"
 PWA_SCHEMA_JS = REPO_ROOT / "pwa" / "js" / "schema.js"
 PWA_ECONOMICS_JS = REPO_ROOT / "pwa" / "js" / "economics.js"
+PWA_TARGET_EDITOR_JS = REPO_ROOT / "pwa" / "js" / "target_editor.js"
 
 
 def _require_node_exe() -> str:
@@ -419,3 +420,109 @@ console.log(JSON.stringify({ bundle_sha256: signed.bundle_sha256, newId }));
         "total_wears_active": 13,
         "unworn_active_count": 1,
     }
+
+
+def test_pwa_target_editor_modified_profile_passes_python_merge_backup(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Edited target_profile from target_editor.js keeps 1:1 Python SHA-256 float parity."""
+    data_dir = tmp_path / "data"
+    db = WardrobeDB(data_dir / "wardrobe.db")
+    db.init_schema()
+    media_dir = data_dir / "media_webp"
+    _seed_sample_garments(db, media_dir)
+
+    exports_dir = data_dir / "exports"
+    export_summary = export_wardrobe_bundle(
+        db=db,
+        target_profile_path=DEFAULT_TARGET_PROFILE,
+        media_webp_dir=media_dir,
+        out_dir=exports_dir,
+    )
+
+    edited_backup_path = tmp_path / "wardrobe_backup_edited_profile.json"
+    edit_profile_script = """
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const [cryptoPath, editorPath, srcBundlePath, dstBackupPath] = process.argv.slice(2);
+const { buildSignedBundle, serializeBundleForExport } = await import(
+  pathToFileURL(cryptoPath).href
+);
+const { updateTargetProfileRow, calculateTargetProfileMinBudgetEur } = await import(
+  pathToFileURL(editorPath).href
+);
+
+const src = JSON.parse(fs.readFileSync(srcBundlePath, "utf8"));
+
+// Edit row 0 with integer float price (25.0) and changed min/max
+let editedProfile = updateTargetProfileRow(src.target_profile, 0, {
+  min_qty: 8,
+  max_qty: 16,
+  est_unit_price_eur: 25.0,
+});
+
+// Edit row 7 (transitional outerwear) with decimal EUR price (115.5) and shifted bounds
+editedProfile = updateTargetProfileRow(editedProfile, 7, {
+  min_qty: 2,
+  max_qty: 4,
+  est_unit_price_eur: 115.5,
+});
+
+const signed = await buildSignedBundle({
+  targetProfile: editedProfile,
+  items: src.items,
+  exportedAt: "2026-12-27T21:15:00Z",
+});
+fs.writeFileSync(dstBackupPath, serializeBundleForExport(signed), "utf8");
+console.log(
+  JSON.stringify({
+    bundle_sha256: signed.bundle_sha256,
+    min_budget_eur: calculateTargetProfileMinBudgetEur(editedProfile),
+  }),
+);
+"""
+    proc = _run_node_esm(
+        tmp_path,
+        "edit_profile_backup.mjs",
+        edit_profile_script,
+        [
+            str(PWA_CRYPTO_JS),
+            str(PWA_TARGET_EDITOR_JS),
+            str(export_summary.bundle_path),
+            str(edited_backup_path),
+        ],
+    )
+    assert proc.returncode == 0, (
+        "Node target_editor backup generation failed:\n"
+        f"STDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+    )
+    js_result = json.loads(proc.stdout.strip())
+
+    # Direct Python API verification
+    merge_summary = merge_phone_backup(db=db, backup_path=edited_backup_path)
+    assert merge_summary.bundle_sha256 == js_result["bundle_sha256"]
+    assert merge_summary.updated_count == 2
+    assert merge_summary.inserted_count == 0
+
+    # Full CLI merge-backup verification
+    merge_code = cli_main(
+        ["merge-backup", "--backup", str(edited_backup_path), "--data-dir", str(data_dir)]
+    )
+    assert merge_code == 0
+    merge_out = json.loads(capsys.readouterr().out)
+    assert merge_out["bundle_sha256"] == js_result["bundle_sha256"]
+
+    # Confirm serialized JSON preserved both 25.0 and 115.5 in target_profile
+    parsed_backup = json.loads(edited_backup_path.read_text(encoding="utf-8"))
+    assert parsed_backup["target_profile"]["targets"][0]["min_qty"] == 8
+    assert parsed_backup["target_profile"]["targets"][0]["max_qty"] == 16
+    assert parsed_backup["target_profile"]["targets"][0]["est_unit_price_eur"] == pytest.approx(
+        25.0
+    )
+    assert parsed_backup["target_profile"]["targets"][7]["min_qty"] == 2
+    assert parsed_backup["target_profile"]["targets"][7]["max_qty"] == 4
+    assert parsed_backup["target_profile"]["targets"][7]["est_unit_price_eur"] == pytest.approx(
+        115.5
+    )

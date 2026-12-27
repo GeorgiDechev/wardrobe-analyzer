@@ -7,12 +7,21 @@
 
 import { decrementWear, logWear } from "../economics.js";
 import { formatEur } from "../engine.js";
+import { calculateWardrobeHealthScore } from "../health_score.js";
 import {
   LAUNDRY_META_KEY,
   normalizeLaundryState,
   recordWearInLaundry,
   revertWearInLaundry,
 } from "../laundry.js";
+import {
+  SAVINGS_BUDGET_META_KEY,
+  calculateYearFinancialSummary,
+  createEmptySavingsBudgetState,
+  deleteAvoidedPurchase,
+  normalizeSavingsBudgetState,
+  setAnnualBudget,
+} from "../savings_budget.js";
 import { CATEGORY_LABELS, SEASON_LABELS, utcNowIso, validateGarment } from "../schema.js";
 
 function escapeHtml(value) {
@@ -104,7 +113,251 @@ function renderValueRankList(items, { emptyText, badgeClass }) {
   `;
 }
 
-function renderEconomicsSubView(container, { economics, dbApi, actions }) {
+function healthScoreToneClass(health) {
+  if (!health || health.is_empty) return "neutral";
+  if (health.score >= 85) return "optimal";
+  if (health.score >= 70) return "blue";
+  if (health.score >= 50) return "surplus";
+  return "gap";
+}
+
+function renderHealthScoreCardHtml(health) {
+  const safeHealth = health || {
+    score: 0,
+    grade: "Празен гардероб",
+    is_empty: true,
+    breakdown: {
+      balance: { score: 0, max: 40 },
+      rotation: { score: 0, max: 35 },
+      efficiency: { score: 0, max: 25 },
+    },
+    deductions: [],
+  };
+  const tone = healthScoreToneClass(safeHealth);
+  const pillClass = tone === "neutral" ? "pill-neutral" : `pill-${tone}`;
+  const scoreColorClass = tone === "neutral" ? "" : `text-${tone}`;
+  const barWidth = Math.max(0, Math.min(100, safeHealth.score));
+
+  const deductionsHtml =
+    safeHealth.deductions && safeHealth.deductions.length > 0
+      ? `
+        <div class="health-deductions" aria-label="Как да вдигнеш резултата">
+          ${safeHealth.deductions
+            .map(
+              (item) => `
+                <button
+                  type="button"
+                  class="health-deduction-btn"
+                  data-health-tab="${escapeHtml(item.target_tab)}"
+                  data-health-subview="${escapeHtml(item.target_subview)}"
+                >
+                  <span class="health-deduction-text">${escapeHtml(item.label)}</span>
+                  <span class="health-deduction-arrow" aria-hidden="true">→</span>
+                </button>
+              `,
+            )
+            .join("")}
+        </div>
+      `
+      : safeHealth.is_empty
+        ? `<p class="section-hint" style="margin: 0;">Добави дрехи или зареди Демо гардероб, за да изчислиш Health Score (0–100).</p>`
+        : `<p class="section-hint text-optimal" style="margin: 0;">Няма значими наказания — отлична форма на гардероба!</p>`;
+
+  return `
+    <section class="card health-card" aria-label="Здраве на гардероба">
+      <div class="health-card-head">
+        <div>
+          <h2 class="section-title">Здраве на гардероба</h2>
+          <p class="section-hint">Wardrobe Health Score (0–100)</p>
+        </div>
+        <span class="pill ${escapeHtml(pillClass)}">${escapeHtml(safeHealth.grade)}</span>
+      </div>
+
+      <div class="health-score-row">
+        <div class="health-score-main ${escapeHtml(scoreColorClass)}">
+          ${safeHealth.score}<span class="health-score-max"> / 100</span>
+        </div>
+      </div>
+
+      <div class="health-progress-track" aria-hidden="true">
+        <div class="health-progress-fill tone-${escapeHtml(tone)}" style="width: ${barWidth}%"></div>
+      </div>
+
+      <div class="health-breakdown-grid">
+        <div class="health-mini-tile">
+          <span class="kpi-label">Баланс</span>
+          <span class="health-mini-val">${safeHealth.breakdown.balance.score} / ${safeHealth.breakdown.balance.max}</span>
+        </div>
+        <div class="health-mini-tile">
+          <span class="kpi-label">Ротация</span>
+          <span class="health-mini-val">${safeHealth.breakdown.rotation.score} / ${safeHealth.breakdown.rotation.max}</span>
+        </div>
+        <div class="health-mini-tile">
+          <span class="kpi-label">Ефективност</span>
+          <span class="health-mini-val">${safeHealth.breakdown.efficiency.score} / ${safeHealth.breakdown.efficiency.max}</span>
+        </div>
+      </div>
+
+      ${deductionsHtml}
+    </section>
+  `;
+}
+
+function renderAnnualBudgetCardHtml(summary) {
+  const safeSummary = summary || {
+    year: utcNowIso().slice(0, 4),
+    spent_eur: 0,
+    saved_eur: 0,
+    avoided_count: 0,
+    annual_budget_eur: null,
+    remaining_budget_eur: null,
+    budget_used_pct: null,
+    over_budget: false,
+    year_saved_events: [],
+  };
+
+  const hasBudget = safeSummary.annual_budget_eur !== null;
+  const limitDisplay = hasBudget ? formatEur(safeSummary.annual_budget_eur) : "Не е зададен";
+  const remainingDisplay = !hasBudget
+    ? "—"
+    : safeSummary.over_budget
+      ? `Преразход ${formatEur(Math.abs(safeSummary.remaining_budget_eur))}`
+      : `Остатък ${formatEur(safeSummary.remaining_budget_eur)}`;
+  const remainingTone = !hasBudget
+    ? ""
+    : safeSummary.over_budget
+      ? "text-gap"
+      : "text-optimal";
+  const usedBarPct =
+    safeSummary.budget_used_pct !== null
+      ? Math.max(0, Math.min(100, safeSummary.budget_used_pct))
+      : safeSummary.over_budget
+        ? 100
+        : 0;
+  const barTone = safeSummary.over_budget ? "gap" : usedBarPct >= 85 ? "surplus" : "optimal";
+
+  const recentEvents = [...(safeSummary.year_saved_events || [])].reverse();
+  const eventsListHtml =
+    recentEvents.length === 0
+      ? `<p class="section-hint" style="margin: 0;">Все още нямаш отбелязани отказани покупки през ${escapeHtml(safeSummary.year)} г. Използвай таб „Пазар → Anti-Impulse“.</p>`
+      : `
+        <div class="saved-events-list">
+          ${recentEvents
+            .map((ev) => {
+              const catLabel = CATEGORY_LABELS[ev.category] || ev.category;
+              const seasonLabel = SEASON_LABELS[ev.season] || ev.season;
+              const verdictClass =
+                ev.verdict === "STOP"
+                  ? "pill-gap"
+                  : ev.verdict === "THINK"
+                    ? "pill-surplus"
+                    : "pill-optimal";
+              return `
+                <div class="saved-event-row">
+                  <div class="saved-event-info">
+                    <div class="saved-event-title">
+                      ${escapeHtml(catLabel)} • ${escapeHtml(ev.color_primary)}
+                      <span class="pill ${escapeHtml(verdictClass)}" style="margin-left: 4px;">${escapeHtml(ev.verdict)}</span>
+                    </div>
+                    <div class="saved-event-meta">
+                      ${escapeHtml(seasonLabel)} · ${escapeHtml(ev.timestamp.slice(0, 10))} · <strong class="text-optimal">${ev.price_eur.toFixed(2)} €</strong>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    class="btn btn-danger saved-event-del-btn"
+                    data-delete-saved-event="${escapeHtml(ev.id)}"
+                  >
+                    Изтрий
+                  </button>
+                </div>
+              `;
+            })
+            .join("")}
+        </div>
+      `;
+
+  return `
+    <section class="card action-stack" aria-label="Годишен бюджет и спестени EUR">
+      <div class="section-header" style="margin-bottom: 0;">
+        <div>
+          <h2 class="section-title">Годишен бюджет и Спестени EUR (${escapeHtml(safeSummary.year)})</h2>
+          <p class="section-hint">Изхарчено по дата на покупка и спестени суми от Anti-Impulse</p>
+        </div>
+        <button id="toggle-annual-budget-editor" type="button" class="btn budget-edit-btn">
+          ${hasBudget ? "Редактирай" : "Задай лимит"}
+        </button>
+      </div>
+
+      <div id="annual-budget-editor" class="budget-editor-box hidden">
+        <label class="form-field">
+          <span class="form-label">Годишен лимит за гардероб (EUR)</span>
+          <input
+            id="annual-budget-input"
+            type="number"
+            inputmode="decimal"
+            min="0"
+            step="10"
+            class="text-input"
+            placeholder="напр. 600"
+            value="${hasBudget ? escapeHtml(String(safeSummary.annual_budget_eur)) : ""}"
+          >
+        </label>
+        <div class="dust-actions">
+          <button id="save-annual-budget-btn" type="button" class="btn btn-primary">Запази</button>
+          <button id="clear-annual-budget-btn" type="button" class="btn">Изчисти лимита</button>
+        </div>
+      </div>
+
+      <div class="budget-stats-grid">
+        <div class="meta-cell">
+          <div class="meta-key">Изхарчено (${escapeHtml(safeSummary.year)})</div>
+          <div class="meta-val text-blue">${escapeHtml(formatEur(safeSummary.spent_eur))}</div>
+        </div>
+        <div class="meta-cell">
+          <div class="meta-key">Годишен лимит</div>
+          <div class="meta-val">${escapeHtml(limitDisplay)}</div>
+        </div>
+        <div class="meta-cell budget-cell-wide">
+          <div class="meta-key">Баланс по лимита</div>
+          <div class="meta-val ${escapeHtml(remainingTone)}">
+            ${escapeHtml(remainingDisplay)}
+            ${safeSummary.budget_used_pct !== null ? ` (${safeSummary.budget_used_pct.toFixed(1)}%)` : ""}
+          </div>
+          ${
+            hasBudget
+              ? `
+                <div class="progress-track" style="margin-top: 6px;" aria-hidden="true">
+                  <div class="progress-fill ${escapeHtml(barTone)}" style="width: ${usedBarPct}%"></div>
+                </div>
+              `
+              : ""
+          }
+        </div>
+      </div>
+
+      <div class="saved-accent-box">
+        <span class="saved-accent-label">Спестени от Anti-Impulse</span>
+        <span class="saved-accent-value">${safeSummary.saved_eur.toFixed(2)} €</span>
+        <span class="saved-accent-sub">(${safeSummary.avoided_count} отказани покупки през ${escapeHtml(safeSummary.year)} г.)</span>
+      </div>
+
+      <details class="collapsible-section">
+        <summary class="collapsible-summary">
+          Последни избегнати покупки (${recentEvents.length})
+        </summary>
+        <div class="collapsible-body">
+          ${eventsListHtml}
+        </div>
+      </details>
+    </section>
+  `;
+}
+
+function renderEconomicsSubView(
+  container,
+  { economics, yearSummary, savingsBudget, garments, dbApi, actions },
+) {
   const safeEcon = economics || {
     active_count: 0,
     priced_active_count: 0,
@@ -117,6 +370,12 @@ function renderEconomicsSubView(container, { economics, dbApi, actions }) {
     best_value_items: [],
     worst_value_items: [],
   };
+
+  const resolvedSavings = normalizeSavingsBudgetState(
+    savingsBudget || createEmptySavingsBudgetState(),
+  );
+  const resolvedYearSummary =
+    yearSummary || calculateYearFinancialSummary(garments || [], resolvedSavings, utcNowIso());
 
   const coveragePct =
     safeEcon.active_count > 0
@@ -184,6 +443,8 @@ function renderEconomicsSubView(container, { economics, dbApi, actions }) {
   container.innerHTML = `
     ${renderSegmentedControlHtml("economics")}
 
+    ${renderAnnualBudgetCardHtml(resolvedYearSummary)}
+
     <section class="kpi-grid economics-kpi-grid" aria-label="Икономически показатели в EUR">
       <div class="kpi-tile">
         <span class="kpi-label">Активен капитал (€)</span>
@@ -245,6 +506,88 @@ function renderEconomicsSubView(container, { economics, dbApi, actions }) {
       </div>
     </section>
   `;
+
+  // Wire Annual Budget editor toggle, save, clear, and avoided purchase delete
+  const toggleBudgetBtn = container.querySelector("#toggle-annual-budget-editor");
+  const budgetEditorEl = container.querySelector("#annual-budget-editor");
+  if (toggleBudgetBtn && budgetEditorEl) {
+    toggleBudgetBtn.addEventListener("click", () => {
+      budgetEditorEl.classList.toggle("hidden");
+      if (!budgetEditorEl.classList.contains("hidden")) {
+        const input = container.querySelector("#annual-budget-input");
+        if (input) input.focus();
+      }
+    });
+  }
+
+  const saveBudgetBtn = container.querySelector("#save-annual-budget-btn");
+  if (saveBudgetBtn) {
+    saveBudgetBtn.addEventListener("click", async () => {
+      const input = container.querySelector("#annual-budget-input");
+      const rawVal = input ? input.value.trim().replace(",", ".") : "";
+      if (!rawVal) {
+        actions.showToast("Въведи валиден годишен лимит в EUR или натисни „Изчисти лимита“.", "error");
+        return;
+      }
+      const parsed = Number(rawVal);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        actions.showToast("Годишният лимит трябва да е неотрицателно число в EUR.", "error");
+        return;
+      }
+      try {
+        const latestState = normalizeSavingsBudgetState(
+          await dbApi.getMeta(SAVINGS_BUDGET_META_KEY),
+        );
+        const nextState = setAnnualBudget(latestState, parsed);
+        await dbApi.setMeta(SAVINGS_BUDGET_META_KEY, nextState);
+        await actions.reloadData({
+          toast: `Годишният лимит е обновен на ${formatEur(nextState.annual_budget_eur)}.`,
+          toastType: "success",
+        });
+      } catch (err) {
+        actions.showToast(`Грешка при запис на годишния лимит: ${err.message}`, "error");
+      }
+    });
+  }
+
+  const clearBudgetBtn = container.querySelector("#clear-annual-budget-btn");
+  if (clearBudgetBtn) {
+    clearBudgetBtn.addEventListener("click", async () => {
+      try {
+        const latestState = normalizeSavingsBudgetState(
+          await dbApi.getMeta(SAVINGS_BUDGET_META_KEY),
+        );
+        const nextState = setAnnualBudget(latestState, null);
+        await dbApi.setMeta(SAVINGS_BUDGET_META_KEY, nextState);
+        await actions.reloadData({
+          toast: "Годишният лимит е премахнат.",
+          toastType: "info",
+        });
+      } catch (err) {
+        actions.showToast(`Грешка при изчистване на лимита: ${err.message}`, "error");
+      }
+    });
+  }
+
+  container.querySelectorAll("[data-delete-saved-event]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const eventId = btn.getAttribute("data-delete-saved-event");
+      if (!eventId) return;
+      try {
+        const latestState = normalizeSavingsBudgetState(
+          await dbApi.getMeta(SAVINGS_BUDGET_META_KEY),
+        );
+        const nextState = deleteAvoidedPurchase(latestState, eventId);
+        await dbApi.setMeta(SAVINGS_BUDGET_META_KEY, nextState);
+        await actions.reloadData({
+          toast: "Записът за избегната покупка е изтрит.",
+          toastType: "info",
+        });
+      } catch (err) {
+        actions.showToast(`Грешка при изтриване: ${err.message}`, "error");
+      }
+    });
+  });
 
   // Wire Dust Detector 1-tap "За разчистване"
   container.querySelectorAll("[data-dust-declutter]").forEach((btn) => {
@@ -313,12 +656,31 @@ function renderEconomicsSubView(container, { economics, dbApi, actions }) {
 
 export function renderMatrixView(
   container,
-  { analysis, economics, targetProfile, subView = "gap", dbApi, actions },
+  {
+    analysis,
+    economics,
+    healthScore = null,
+    yearSummary = null,
+    savingsBudget = null,
+    garments = [],
+    targetProfile,
+    demoModeActive = false,
+    subView = "gap",
+    dbApi,
+    actions,
+  },
 ) {
   const activeSubView = subView === "economics" ? "economics" : "gap";
 
   if (activeSubView === "economics") {
-    renderEconomicsSubView(container, { economics, dbApi, actions });
+    renderEconomicsSubView(container, {
+      economics,
+      yearSummary,
+      savingsBudget,
+      garments,
+      dbApi,
+      actions,
+    });
     container.querySelectorAll("[data-matrix-subview]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const nextSubView = btn.getAttribute("data-matrix-subview");
@@ -331,6 +693,31 @@ export function renderMatrixView(
   }
 
   const { kpi, matrixRows, outOfProfile } = analysis;
+  const resolvedHealth =
+    healthScore || calculateWardrobeHealthScore(garments, targetProfile, economics, utcNowIso());
+
+  const onboardingHtml =
+    kpi.total_items === 0 && !demoModeActive
+      ? `
+        <section class="card onboarding-card action-stack" aria-label="Бърз старт">
+          <div>
+            <h2 class="section-title">Добре дошъл в Гардероб Мастер</h2>
+            <p class="section-hint">
+              Гардеробът ти все още е празен. Можеш да тестваш веднага всички функции с 16 примерни дрехи
+              (100% офлайн) или да импортираш реалния си каталог от таб „Данни“.
+            </p>
+          </div>
+          <div class="onboarding-actions">
+            <button type="button" class="btn btn-primary btn-full" data-action="load-demo">
+              Зареди Демо гардероб (16 дрехи)
+            </button>
+            <button type="button" class="btn btn-blue btn-full" data-action="go-import-data">
+              Към Импорт (Данни)
+            </button>
+          </div>
+        </section>
+      `
+      : "";
 
   const reviewTileHtml =
     kpi.needs_review_count > 0
@@ -412,6 +799,9 @@ export function renderMatrixView(
   container.innerHTML = `
     ${renderSegmentedControlHtml("gap")}
 
+    ${onboardingHtml}
+    ${renderHealthScoreCardHtml(resolvedHealth)}
+
     <section class="kpi-grid" aria-label="Ключови показатели">
       <div class="kpi-tile">
         <span class="kpi-label">Активни дрехи</span>
@@ -479,6 +869,32 @@ export function renderMatrixView(
       actions.switchTab("shopping");
     });
   }
+
+  const loadDemoBtn = container.querySelector('[data-action="load-demo"]');
+  if (loadDemoBtn && typeof actions.startDemoMode === "function") {
+    loadDemoBtn.addEventListener("click", () => {
+      actions.startDemoMode();
+    });
+  }
+
+  const goImportBtn = container.querySelector('[data-action="go-import-data"]');
+  if (goImportBtn) {
+    goImportBtn.addEventListener("click", () => {
+      actions.switchTab("data");
+    });
+  }
+
+  container.querySelectorAll("[data-health-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const targetTab = btn.getAttribute("data-health-tab");
+      const targetSubView = btn.getAttribute("data-health-subview");
+      if (targetTab && typeof actions.navigateToTarget === "function") {
+        actions.navigateToTarget(targetTab, targetSubView);
+      } else if (targetTab) {
+        actions.switchTab(targetTab);
+      }
+    });
+  });
 
   return () => {};
 }

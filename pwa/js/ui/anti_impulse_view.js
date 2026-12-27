@@ -11,6 +11,12 @@
 import { evaluatePurchaseCandidate } from "../anti_impulse.js";
 import { formatEur } from "../engine.js";
 import {
+  SAVINGS_BUDGET_META_KEY,
+  calculateYearFinancialSummary,
+  normalizeSavingsBudgetState,
+  recordAvoidedPurchase,
+} from "../savings_budget.js";
+import {
   CATEGORY_LABELS,
   COLOR_PRESETS,
   SEASON_LABELS,
@@ -18,6 +24,7 @@ import {
   VALID_CATEGORIES,
   VALID_SEASONS,
   VALID_STYLES,
+  utcNowIso,
 } from "../schema.js";
 
 function escapeHtml(value) {
@@ -253,6 +260,21 @@ export function renderAntiImpulseView(
         `
         : "";
 
+    const saveAvoidedButtonHtml =
+      parsedPrice !== null &&
+      parsedPrice > 0 &&
+      (result.verdict === "STOP" || result.verdict === "THINK")
+        ? `
+          <button
+            type="button"
+            class="btn btn-save-avoided btn-full"
+            data-ai-save-avoided="${escapeHtml(result.verdict)}"
+          >
+            Отказах се (Спестих ${parsedPrice.toFixed(2)} €)
+          </button>
+        `
+        : "";
+
     return `
       <section class="verdict-banner ${verdictCssClass(result.verdict)}" role="status" aria-live="polite">
         <div class="verdict-head">
@@ -277,6 +299,7 @@ export function renderAntiImpulseView(
           ${result.reasons.map((reason) => `<li>${escapeHtml(reason)}</li>`).join("")}
         </ul>
 
+        ${saveAvoidedButtonHtml}
         ${addButtonHtml}
       </section>
 
@@ -312,6 +335,47 @@ export function renderAntiImpulseView(
   };
 
   const wireEvaluationActions = (evalRoot) => {
+    const saveAvoidedBtn = evalRoot.querySelector("[data-ai-save-avoided]");
+    if (saveAvoidedBtn) {
+      saveAvoidedBtn.addEventListener("click", async () => {
+        const verdict = saveAvoidedBtn.getAttribute("data-ai-save-avoided") || "STOP";
+        const rawPrice = currentDraft.price_eur.trim();
+        const numericPrice = rawPrice !== "" ? Number(rawPrice) : null;
+        if (numericPrice === null || !Number.isFinite(numericPrice) || numericPrice <= 0) {
+          actions.showToast("Въведи положителна цена в EUR, за да запишеш спестената сума.", "error");
+          return;
+        }
+        saveAvoidedBtn.disabled = true;
+        try {
+          const nowIso = utcNowIso();
+          const latestState = normalizeSavingsBudgetState(
+            await dbApi.getMeta(SAVINGS_BUDGET_META_KEY),
+          );
+          const nextState = recordAvoidedPurchase(
+            latestState,
+            {
+              category: currentDraft.category,
+              season: currentDraft.season,
+              color_primary: currentDraft.color_primary.trim(),
+              price_eur: numericPrice,
+              note: "Anti-Impulse отказ в магазина",
+            },
+            verdict,
+            nowIso,
+          );
+          await dbApi.setMeta(SAVINGS_BUDGET_META_KEY, nextState);
+          const yearSummary = calculateYearFinancialSummary(garments, nextState, nowIso);
+          await actions.reloadData({
+            toast: `Браво! Спести ${numericPrice.toFixed(2)} € — общо ${yearSummary.saved_eur.toFixed(2)} € тази година`,
+            toastType: "success",
+          });
+        } catch (err) {
+          saveAvoidedBtn.disabled = false;
+          actions.showToast(`Грешка при запис на спестена сума: ${err.message}`, "error");
+        }
+      });
+    }
+
     const addBtn = evalRoot.querySelector("[data-ai-add-garment]");
     if (addBtn) {
       addBtn.addEventListener("click", () => {
