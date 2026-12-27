@@ -16,8 +16,9 @@ import {
   VALID_SEASONS,
   VALID_STYLES,
   createPhoneGarment,
-  utcNowIso,
 } from "../schema.js";
+
+const DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 
 function escapeHtml(value) {
   return String(value)
@@ -38,6 +39,8 @@ export function renderCaptureView(container, { prefill, dbApi, actions }) {
     style: "",
     notes: "",
     purchase_price_eur: "",
+    purchase_date: "",
+    economicsOpen: false,
   };
 
   let previewObjectUrl = null;
@@ -188,19 +191,33 @@ export function renderCaptureView(container, { prefill, dbApi, actions }) {
       </section>
 
       <section class="card action-stack">
-        <label class="form-field">
-          <span class="form-label">Цена при покупка в EUR (по избор)</span>
-          <input
-            id="capture-price-input"
-            type="number"
-            inputmode="decimal"
-            step="0.01"
-            min="0"
-            class="text-input"
-            placeholder="напр. 39.90"
-            value="${escapeHtml(draft.purchase_price_eur)}"
-          >
-        </label>
+        <details id="capture-economics-details" class="collapsible-section" ${draft.economicsOpen ? "open" : ""}>
+          <summary class="collapsible-summary">Цена и дата (EUR, по желание)</summary>
+          <div class="collapsible-body form-grid-2">
+            <label class="form-field">
+              <span class="form-label">Цена (EUR)</span>
+              <input
+                id="capture-price-input"
+                type="number"
+                inputmode="decimal"
+                step="0.01"
+                min="0"
+                class="text-input"
+                placeholder="напр. 39.90"
+                value="${escapeHtml(draft.purchase_price_eur)}"
+              >
+            </label>
+            <label class="form-field">
+              <span class="form-label">Дата на покупка</span>
+              <input
+                id="capture-purchase-date-input"
+                type="date"
+                class="text-input"
+                value="${escapeHtml(draft.purchase_date)}"
+              >
+            </label>
+          </div>
+        </details>
 
         <label class="form-field">
           <span class="form-label">Бележка (по избор)</span>
@@ -300,10 +317,24 @@ export function renderCaptureView(container, { prefill, dbApi, actions }) {
       });
     }
 
+    const economicsDetails = container.querySelector("#capture-economics-details");
+    if (economicsDetails) {
+      economicsDetails.addEventListener("toggle", () => {
+        draft.economicsOpen = economicsDetails.open;
+      });
+    }
+
     const priceInput = container.querySelector("#capture-price-input");
     if (priceInput) {
       priceInput.addEventListener("input", (event) => {
         draft.purchase_price_eur = event.target.value;
+      });
+    }
+
+    const purchaseDateInput = container.querySelector("#capture-purchase-date-input");
+    if (purchaseDateInput) {
+      purchaseDateInput.addEventListener("input", (event) => {
+        draft.purchase_date = event.target.value;
       });
     }
 
@@ -333,7 +364,6 @@ export function renderCaptureView(container, { prefill, dbApi, actions }) {
           }
 
           let parsedPrice = null;
-          let purchaseDate = null;
           if (draft.purchase_price_eur.trim() !== "") {
             const numericPrice = Number(draft.purchase_price_eur);
             if (!Number.isFinite(numericPrice) || numericPrice < 0) {
@@ -341,7 +371,19 @@ export function renderCaptureView(container, { prefill, dbApi, actions }) {
               return;
             }
             parsedPrice = numericPrice;
-            purchaseDate = utcNowIso().slice(0, 10);
+          }
+
+          let purchaseDate = null;
+          if (draft.purchase_date.trim() !== "") {
+            const trimmedDate = draft.purchase_date.trim();
+            if (
+              !DATE_ONLY_REGEX.test(trimmedDate) ||
+              !Number.isFinite(Date.parse(`${trimmedDate}T00:00:00Z`))
+            ) {
+              paint("Датата на покупка трябва да е валидна (YYYY-MM-DD).");
+              return;
+            }
+            purchaseDate = trimmedDate;
           }
 
           const garment = createPhoneGarment({

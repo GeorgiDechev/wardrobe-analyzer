@@ -20,6 +20,10 @@ def _make_garment(
     status: str = "active",
     review_state: str = "ok",
     review_reason: str | None = None,
+    purchase_price_eur: float | None = None,
+    purchase_date: str | None = None,
+    wear_count: int = 0,
+    last_worn_at: str | None = None,
 ) -> Garment:
     """Build a valid canonical Garment record for stats testing."""
     return Garment(
@@ -35,6 +39,10 @@ def _make_garment(
         review_reason=review_reason,
         ai_confidence=0.88 if review_state == "ok" else 0.45,
         notes="",
+        purchase_price_eur=purchase_price_eur,
+        purchase_date=purchase_date,
+        wear_count=wear_count,
+        last_worn_at=last_worn_at,
         created_at="2026-12-27T10:00:00Z",
         updated_at="2026-12-27T10:00:00Z",
     )
@@ -65,6 +73,12 @@ def test_cli_stats_missing_db_is_fail_closed_and_creates_nothing(
             "repair": 0,
         },
         "db_exists": False,
+        "economics": {
+            "priced_active_count": 0,
+            "total_active_capital_eur": 0.0,
+            "total_wears_active": 0,
+            "unworn_active_count": 0,
+        },
         "review_reasons": {},
         "total_garments": 0,
     }
@@ -89,6 +103,10 @@ def test_cli_stats_populated_db_returns_exact_breakdowns(
             category="tshirt",
             status="active",
             review_state="ok",
+            purchase_price_eur=24.95,
+            purchase_date="2026-04-01",
+            wear_count=5,
+            last_worn_at="2026-12-20T09:00:00Z",
         ),
         _make_garment(
             garment_id="grm_000000000002",
@@ -97,6 +115,8 @@ def test_cli_stats_populated_db_returns_exact_breakdowns(
             status="active",
             review_state="needs_review",
             review_reason="low_confidence",
+            purchase_price_eur=35.10,
+            wear_count=0,
         ),
         _make_garment(
             garment_id="grm_000000000003",
@@ -104,6 +124,8 @@ def test_cli_stats_populated_db_returns_exact_breakdowns(
             category="jeans_pants",
             status="declutter",
             review_state="ok",
+            purchase_price_eur=99.00,
+            wear_count=12,
         ),
         _make_garment(
             garment_id="grm_000000000004",
@@ -112,6 +134,8 @@ def test_cli_stats_populated_db_returns_exact_breakdowns(
             status="repair",
             review_state="needs_review",
             review_reason="low_confidence",
+            purchase_price_eur=140.00,
+            wear_count=7,
         ),
         _make_garment(
             garment_id="grm_000000000005",
@@ -120,6 +144,8 @@ def test_cli_stats_populated_db_returns_exact_breakdowns(
             status="archive",
             review_state="needs_review",
             review_reason="invalid_json",
+            purchase_price_eur=50.00,
+            wear_count=3,
         ),
         _make_garment(
             garment_id="grm_000000000006",
@@ -128,6 +154,9 @@ def test_cli_stats_populated_db_returns_exact_breakdowns(
             status="active",
             review_state="needs_review",
             review_reason=None,
+            purchase_price_eur=None,
+            wear_count=2,
+            last_worn_at="2026-12-26T12:00:00Z",
         ),
     ]
     for item in items:
@@ -155,6 +184,12 @@ def test_cli_stats_populated_db_returns_exact_breakdowns(
             "repair": 1,
         },
         "db_exists": True,
+        "economics": {
+            "priced_active_count": 2,
+            "total_active_capital_eur": 60.05,
+            "total_wears_active": 7,
+            "unworn_active_count": 1,
+        },
         "review_reasons": {
             "invalid_json": 1,
             "low_confidence": 2,

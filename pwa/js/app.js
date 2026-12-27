@@ -6,7 +6,9 @@
  */
 
 import { dbApi } from "./db.js";
+import { calculateWardrobeEconomics } from "./economics.js";
 import { analyzeWardrobe, formatEur } from "./engine.js";
+import { utcNowIso } from "./schema.js";
 import { renderCaptureView } from "./ui/capture_view.js";
 import { renderDataView } from "./ui/data_view.js";
 import { renderInventoryView } from "./ui/inventory_view.js";
@@ -25,11 +27,13 @@ const DEFAULT_FILTERS = Object.freeze({
 
 const state = {
   activeTab: "matrix",
+  matrixSubView: "gap",
   garments: [],
   targetProfile: null,
   mediaCount: 0,
   meta: {},
   analysis: null,
+  economics: null,
   filters: { ...DEFAULT_FILTERS },
   capturePrefill: null,
 };
@@ -44,20 +48,62 @@ const headerSubtitleEl = document.getElementById("header-subtitle");
 const offlineBadgeEl = document.getElementById("offline-badge");
 const navButtons = Array.from(document.querySelectorAll(".nav-btn"));
 
-function showToast(message, type = "info") {
+function showToast(message, type = "info", options = {}) {
   if (!toastEl) return;
   if (toastTimer) {
     clearTimeout(toastTimer);
+    toastTimer = null;
   }
-  toastEl.textContent = message;
+
+  toastEl.innerHTML = "";
   toastEl.className = "toast";
   if (type === "success") toastEl.classList.add("toast-success");
   else if (type === "error") toastEl.classList.add("toast-error");
   else if (type === "warn") toastEl.classList.add("toast-warn");
 
+  const actionLabel = options && options.actionLabel ? String(options.actionLabel) : "";
+  const onAction = options && typeof options.onAction === "function" ? options.onAction : null;
+
+  if (actionLabel && onAction) {
+    toastEl.classList.add("toast-with-action");
+    const msgSpan = document.createElement("span");
+    msgSpan.className = "toast-message";
+    msgSpan.textContent = message;
+
+    const actionBtn = document.createElement("button");
+    actionBtn.type = "button";
+    actionBtn.className = "toast-action-btn";
+    actionBtn.textContent = actionLabel;
+    actionBtn.addEventListener("click", async () => {
+      if (toastTimer) {
+        clearTimeout(toastTimer);
+        toastTimer = null;
+      }
+      actionBtn.disabled = true;
+      toastEl.classList.add("hidden");
+      try {
+        await onAction();
+      } catch (err) {
+        showToast(`Грешка при действие „${actionLabel}“: ${err.message}`, "error");
+      }
+    });
+
+    toastEl.appendChild(msgSpan);
+    toastEl.appendChild(actionBtn);
+  } else {
+    toastEl.textContent = message;
+  }
+
+  const durationMs =
+    options && Number.isFinite(options.durationMs)
+      ? options.durationMs
+      : actionLabel && onAction
+        ? 6000
+        : 4200;
+
   toastTimer = setTimeout(() => {
     toastEl.classList.add("hidden");
-  }, 4200);
+  }, durationMs);
 }
 
 function updateNavActiveState() {
@@ -91,7 +137,10 @@ function renderActiveView({ preserveFocusId = null } = {}) {
   if (state.activeTab === "matrix") {
     activeViewCleanup = renderMatrixView(viewRoot, {
       analysis: state.analysis,
+      economics: state.economics,
       targetProfile: state.targetProfile,
+      subView: state.matrixSubView,
+      dbApi,
       actions,
     });
   } else if (state.activeTab === "shopping") {
@@ -152,10 +201,16 @@ async function syncDataInBackground() {
   state.mediaCount = mediaCount;
   state.meta = meta;
   state.analysis = analyzeWardrobe(garments, targetProfile);
+  state.economics = calculateWardrobeEconomics(garments, utcNowIso());
   updateHeaderSummary();
 }
 
-async function reloadData({ toast = null, toastType = "info", switchToTab = null } = {}) {
+async function reloadData({
+  toast = null,
+  toastType = "info",
+  toastAction = null,
+  switchToTab = null,
+} = {}) {
   await syncDataInBackground();
 
   if (switchToTab) {
@@ -163,7 +218,7 @@ async function reloadData({ toast = null, toastType = "info", switchToTab = null
   }
   renderActiveView();
   if (toast) {
-    showToast(toast, toastType);
+    showToast(toast, toastType, toastAction || {});
   }
 }
 
@@ -175,6 +230,10 @@ const actions = {
     state.activeTab = tabName;
     renderActiveView();
     window.scrollTo({ top: 0, behavior: "instant" });
+  },
+  setMatrixSubView(subView) {
+    state.matrixSubView = subView === "economics" ? "economics" : "gap";
+    renderActiveView();
   },
   openCaptureWithPrefill({ category, season }) {
     state.capturePrefill = { category, season };

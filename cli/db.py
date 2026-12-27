@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import sqlite3
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -386,6 +387,12 @@ class WardrobeDB:
         by_review_state: dict[str, int] = {state: 0 for state in VALID_REVIEW_STATES}
         by_category: dict[str, int] = {}
         review_reasons: dict[str, int] = {}
+        economics: dict[str, int | float] = {
+            "total_active_capital_eur": 0.0,
+            "priced_active_count": 0,
+            "total_wears_active": 0,
+            "unworn_active_count": 0,
+        }
 
         if not self.db_path.is_file():
             return {
@@ -395,6 +402,7 @@ class WardrobeDB:
                 "by_review_state": by_review_state,
                 "by_category": by_category,
                 "review_reasons": review_reasons,
+                "economics": economics,
             }
 
         ro_uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
@@ -412,6 +420,7 @@ class WardrobeDB:
                     "by_review_state": by_review_state,
                     "by_category": by_category,
                     "review_reasons": review_reasons,
+                    "economics": economics,
                 }
 
             total_row = conn.execute("SELECT COUNT(*) AS cnt FROM garments").fetchone()
@@ -449,6 +458,41 @@ class WardrobeDB:
             ).fetchall():
                 review_reasons[str(row["reason"])] = int(row["cnt"])
 
+            econ_row = conn.execute(
+                """
+                SELECT
+                    COALESCE(
+                        SUM(
+                            CASE
+                                WHEN purchase_price_eur IS NOT NULL THEN purchase_price_eur
+                                ELSE 0.0
+                            END
+                        ),
+                        0.0
+                    ) AS total_active_capital_eur,
+                    COALESCE(
+                        SUM(CASE WHEN purchase_price_eur IS NOT NULL THEN 1 ELSE 0 END),
+                        0
+                    ) AS priced_active_count,
+                    COALESCE(SUM(wear_count), 0) AS total_wears_active,
+                    COALESCE(
+                        SUM(CASE WHEN wear_count = 0 THEN 1 ELSE 0 END),
+                        0
+                    ) AS unworn_active_count
+                FROM garments
+                WHERE status = 'active'
+                """
+            ).fetchone()
+            if econ_row is not None:
+                raw_capital = float(econ_row["total_active_capital_eur"])
+                safe_capital = round(raw_capital, 2) if math.isfinite(raw_capital) else 0.0
+                economics = {
+                    "total_active_capital_eur": safe_capital,
+                    "priced_active_count": int(econ_row["priced_active_count"]),
+                    "total_wears_active": int(econ_row["total_wears_active"]),
+                    "unworn_active_count": int(econ_row["unworn_active_count"]),
+                }
+
             return {
                 "db_exists": True,
                 "total_garments": total_garments,
@@ -456,6 +500,7 @@ class WardrobeDB:
                 "by_review_state": by_review_state,
                 "by_category": by_category,
                 "review_reasons": review_reasons,
+                "economics": economics,
             }
         finally:
             conn.close()
