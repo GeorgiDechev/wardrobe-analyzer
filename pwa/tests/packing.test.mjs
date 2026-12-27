@@ -233,3 +233,54 @@ test("Fail-closed validation rejects out-of-range days and invalid climate/trip_
     SchemaValidationError,
   );
 });
+
+
+test("Laundry integration excludes dirty active garments and populates excluded_laundry", () => {
+  const wardrobe = [
+    makeGarment("jp_dirty", "jeans_pants", "all_season", "navy", "casual"),
+    makeGarment("jp_clean", "jeans_pants", "all_season", "beige", "casual"),
+    makeGarment("ts_dirty", "tshirt", "all_season", "white", "casual"),
+    makeGarment("ts_clean", "tshirt", "all_season", "grey", "casual"),
+    makeGarment("sh_clean", "shoes", "transitional", "brown", "casual"),
+    makeGarment("ow_clean", "outerwear", "transitional", "olive", "casual"),
+  ];
+
+  const laundryState = {
+    items: {
+      jp_dirty: {
+        wears_since_wash: 4,
+        in_laundry: true,
+        marked_at: "2026-05-02T10:00:00Z",
+      },
+      ts_dirty: {
+        wears_since_wash: 1,
+        in_laundry: true,
+        marked_at: "2026-05-02T10:00:00Z",
+      },
+    },
+  };
+
+  // Default (include_laundry = false): excludes dirty items and warns in excluded_laundry
+  const excludedCapsule = generateCarryOnCapsule(
+    { days: 2, climate: "mild", trip_type: "city" },
+    wardrobe,
+    laundryState,
+  );
+  assertNoDuplicateIds(excludedCapsule);
+  const packedIds = excludedCapsule.items.map((e) => e.garment.id);
+  assert.ok(!packedIds.includes("jp_dirty"));
+  assert.ok(!packedIds.includes("ts_dirty"));
+  assert.ok(packedIds.includes("jp_clean"));
+  assert.ok(packedIds.includes("ts_clean"));
+  const excludedLaundryIds = excludedCapsule.excluded_laundry.map((e) => e.garment.id).sort();
+  assert.deepEqual(excludedLaundryIds, ["jp_dirty", "ts_dirty"]);
+
+  // Opt-in (include_laundry = true): allows dirty items back in and leaves excluded_laundry empty
+  const includedCapsule = generateCarryOnCapsule(
+    { days: 2, climate: "mild", trip_type: "city", include_laundry: true },
+    wardrobe,
+    laundryState,
+  );
+  assertNoDuplicateIds(includedCapsule);
+  assert.deepEqual(includedCapsule.excluded_laundry, []);
+});

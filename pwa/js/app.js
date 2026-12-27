@@ -8,6 +8,8 @@
 import { dbApi } from "./db.js";
 import { calculateWardrobeEconomics } from "./economics.js";
 import { analyzeWardrobe, formatEur } from "./engine.js";
+import { LAUNDRY_META_KEY, normalizeLaundryState, pruneLaundryState } from "./laundry.js";
+import { SAVED_OUTFITS_META_KEY } from "./outfit_advisor.js";
 import { utcNowIso } from "./schema.js";
 import { renderCaptureView } from "./ui/capture_view.js";
 import { renderDataView } from "./ui/data_view.js";
@@ -37,10 +39,20 @@ const state = {
     style: "casual",
     price_eur: "",
   },
+  outfitDraft: {
+    temp: "mild",
+    rain_wind: false,
+    occasion: "casual",
+    anchor_garment_id: null,
+    include_laundry: false,
+    exclude_signatures: [],
+  },
   garments: [],
   targetProfile: null,
   mediaCount: 0,
   meta: {},
+  laundry: { items: {} },
+  savedOutfits: [],
   analysis: null,
   economics: null,
   filters: { ...DEFAULT_FILTERS },
@@ -168,6 +180,9 @@ function renderActiveView({ preserveFocusId = null } = {}) {
       filters: state.filters,
       subView: state.inventorySubView,
       meta: state.meta,
+      laundryState: state.laundry,
+      savedOutfits: state.savedOutfits,
+      outfitDraft: state.outfitDraft,
       dbApi,
       modalRoot,
       actions,
@@ -216,6 +231,10 @@ async function syncDataInBackground() {
   state.targetProfile = targetProfile;
   state.mediaCount = mediaCount;
   state.meta = meta;
+  state.laundry = pruneLaundryState(normalizeLaundryState(meta[LAUNDRY_META_KEY]), garments);
+  state.savedOutfits = Array.isArray(meta[SAVED_OUTFITS_META_KEY])
+    ? meta[SAVED_OUTFITS_META_KEY]
+    : [];
   state.analysis = analyzeWardrobe(garments, targetProfile);
   state.economics = calculateWardrobeEconomics(garments, utcNowIso());
   updateHeaderSummary();
@@ -256,8 +275,15 @@ const actions = {
     renderActiveView();
   },
   setInventorySubView(subView) {
-    state.inventorySubView = subView === "packing" ? "packing" : "inventory";
+    if (subView === "packing" || subView === "outfits") {
+      state.inventorySubView = subView;
+    } else {
+      state.inventorySubView = "inventory";
+    }
     renderActiveView();
+  },
+  updateOutfitDraft(patch) {
+    state.outfitDraft = { ...state.outfitDraft, ...patch };
   },
   updateAntiImpulseDraft(patch) {
     state.antiImpulseDraft = { ...state.antiImpulseDraft, ...patch };

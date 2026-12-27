@@ -8,7 +8,7 @@
  *   - Fail-closed block (403) for any external/cross-origin network requests.
  */
 
-const CACHE_NAME = "wardrobe-analyzer-v4";
+const CACHE_NAME = "wardrobe-analyzer-v5";
 
 const PRECACHE_ASSETS = [
   "./",
@@ -27,6 +27,8 @@ const PRECACHE_ASSETS = [
   "./js/color_harmony.js",
   "./js/anti_impulse.js",
   "./js/packing.js",
+  "./js/laundry.js",
+  "./js/outfit_advisor.js",
   "./js/db.js",
   "./js/image_capture.js",
   "./js/backup.js",
@@ -35,6 +37,7 @@ const PRECACHE_ASSETS = [
   "./js/ui/shopping_view.js",
   "./js/ui/anti_impulse_view.js",
   "./js/ui/inventory_view.js",
+  "./js/ui/outfit_view.js",
   "./js/ui/packing_view.js",
   "./js/ui/capture_view.js",
   "./js/ui/data_view.js",

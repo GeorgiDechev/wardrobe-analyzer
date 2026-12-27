@@ -1671,3 +1671,233 @@ body {
   color: var(--accent-blue);
   border: 1px solid rgba(56, 189, 248, 0.4);
 }
+
+
+/* v2 Phase 3: Daily Outfit Advisor, Anchor-Piece, Smart Laundry Buffer & Lookbook */
+.segmented-control-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.pill-laundry {
+  background: rgba(251, 146, 60, 0.18);
+  color: #fdba74;
+  border: 1px solid rgba(251, 146, 60, 0.45);
+}
+
+.laundry-banner-btn {
+  width: 100%;
+  min-height: 50px;
+  padding: 10px 14px;
+  border-radius: var(--radius-lg);
+  border: 1px solid rgba(251, 146, 60, 0.5);
+  background: linear-gradient(135deg, rgba(251, 146, 60, 0.16) 0%, rgba(18, 23, 34, 0.96) 100%);
+  color: var(--text-primary);
+  font-family: inherit;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.laundry-banner-btn:active {
+  transform: scale(0.985);
+}
+
+.laundry-banner-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.laundry-banner-hint {
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+}
+
+.laundry-banner-cta {
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: #fdba74;
+  white-space: nowrap;
+}
+
+.laundry-bar-empty {
+  display: flex;
+  justify-content: flex-start;
+}
+
+.laundry-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.laundry-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-2);
+}
+
+.laundry-row-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.laundry-item-btn {
+  flex-shrink: 0;
+  padding: 8px 12px;
+  font-size: 0.84rem;
+}
+
+.packing-laundry-card {
+  border-color: rgba(251, 146, 60, 0.5);
+  background: rgba(251, 146, 60, 0.08);
+}
+
+.outfit-laundry-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border-color: rgba(251, 146, 60, 0.45);
+}
+
+.outfit-variants-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.outfit-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.outfit-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.outfit-score-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.outfit-strip {
+  display: flex;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  gap: 10px;
+  padding-bottom: 4px;
+}
+
+.outfit-piece {
+  width: 112px;
+  flex-shrink: 0;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.outfit-piece.is-anchor {
+  border-color: var(--accent-blue);
+  background: rgba(56, 189, 248, 0.1);
+}
+
+.outfit-piece-thumb {
+  width: 100%;
+  height: 98px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-3);
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+}
+
+.outfit-piece-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.outfit-piece-slot {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--accent-blue);
+}
+
+.outfit-piece-meta {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.outfit-piece-color {
+  font-size: 0.74rem;
+  color: var(--text-secondary);
+}
+
+.outfit-mini-pill {
+  padding: 2px 7px;
+  font-size: 0.68rem;
+  align-self: flex-start;
+}
+
+.outfit-card-actions {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 8px;
+}
+
+@media (min-width: 440px) {
+  .outfit-card-actions {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.btn-saved-star {
+  background: var(--state-surplus-bg);
+  border-color: var(--state-surplus);
+  color: var(--state-surplus);
+}
+
+.outfit-pagination-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.lookbook-card {
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
