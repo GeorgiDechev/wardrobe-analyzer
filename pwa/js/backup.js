@@ -57,6 +57,10 @@ export async function importPcBundleText(jsonText, storage = dbApi) {
     importTimestamp: importedAt,
   });
 
+  if (typeof storage.setMeta === "function") {
+    await storage.setMeta("demo_mode_active", false);
+  }
+
   return {
     itemCount: summary.itemCount,
     targetCount: summary.targetCount,
@@ -79,6 +83,10 @@ export async function restoreMasterBackupText(jsonText, storage = dbApi) {
     schemaVersion: bundle.schema_version,
     importTimestamp: restoredAt,
   });
+
+  if (typeof storage.setMeta === "function") {
+    await storage.setMeta("demo_mode_active", false);
+  }
 
   return {
     itemCount: summary.itemCount,

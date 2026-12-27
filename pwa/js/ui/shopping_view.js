@@ -60,6 +60,8 @@ export function renderShoppingView(
     analysis,
     garments = [],
     targetProfile = null,
+    savingsBudget = null,
+    yearSummary = null,
     subView = "list",
     antiImpulseDraft = null,
     dbApi = null,
@@ -74,6 +76,7 @@ export function renderShoppingView(
       headerHtml: segmentedHtml,
       garments,
       targetProfile,
+      savingsBudget,
       draft: antiImpulseDraft,
       dbApi,
       actions,
@@ -83,6 +86,44 @@ export function renderShoppingView(
   }
 
   const { kpi, shoppingList } = analysis;
+
+  const hasBudget = yearSummary && yearSummary.annual_budget_eur !== null;
+  const hasSavings = yearSummary && yearSummary.saved_eur > 0;
+  const financeStripHtml =
+    hasBudget || hasSavings
+      ? `
+        <section class="finance-strip" aria-label="Годишен бюджет и спестени EUR">
+          ${
+            hasBudget
+              ? `
+                <div class="finance-strip-item">
+                  <span class="kpi-label">Годишен бюджет (${escapeHtml(yearSummary.year)})</span>
+                  <span class="finance-strip-val ${yearSummary.over_budget ? "text-gap" : "text-blue"}">
+                    ${
+                      yearSummary.over_budget
+                        ? `Преразход ${escapeHtml(formatEur(Math.abs(yearSummary.remaining_budget_eur)))}`
+                        : `Остават ${escapeHtml(formatEur(yearSummary.remaining_budget_eur))}`
+                    }
+                  </span>
+                </div>
+              `
+              : ""
+          }
+          ${
+            hasSavings
+              ? `
+                <div class="finance-strip-item">
+                  <span class="kpi-label">Спестени (${escapeHtml(yearSummary.year)})</span>
+                  <span class="finance-strip-val text-optimal">
+                    +${yearSummary.saved_eur.toFixed(2)} € (${yearSummary.avoided_count})
+                  </span>
+                </div>
+              `
+              : ""
+          }
+        </section>
+      `
+      : "";
 
   const listHtml =
     shoppingList.length === 0
@@ -130,6 +171,7 @@ export function renderShoppingView(
 
   container.innerHTML = `
     ${segmentedHtml}
+    ${financeStripHtml}
 
     <section class="budget-hero">
       <span class="kpi-label">Общ бюджет за попълване (EUR)</span>

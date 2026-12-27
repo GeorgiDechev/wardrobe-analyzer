@@ -1901,3 +1901,353 @@ body {
   flex-direction: column;
   gap: 10px;
 }
+
+/* v2 Final (PR #7): Demo Banner, Wardrobe Health Score, Annual Budget & Target Profile Editor */
+.demo-banner {
+  position: sticky;
+  top: 63px;
+  z-index: 22;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px;
+  background: linear-gradient(90deg, #3b2a0a 0%, #2b1d07 100%);
+  border-bottom: 1px solid var(--state-surplus);
+  color: #fde68a;
+}
+
+.demo-banner-label {
+  font-size: 0.84rem;
+  font-weight: 800;
+  letter-spacing: 0.01em;
+}
+
+.demo-banner-btn {
+  min-height: var(--tap-min);
+  padding: 6px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--state-surplus);
+  background: rgba(251, 191, 36, 0.2);
+  color: #fef3c7;
+  font-family: inherit;
+  font-size: 0.82rem;
+  font-weight: 800;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.demo-banner-btn:active {
+  transform: scale(0.97);
+}
+
+.onboarding-card {
+  border-color: var(--accent-blue);
+  background: linear-gradient(135deg, rgba(56, 189, 248, 0.14) 0%, rgba(18, 23, 34, 0.96) 100%);
+}
+
+.onboarding-actions {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 8px;
+}
+
+@media (min-width: 480px) {
+  .onboarding-actions {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.health-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.health-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.health-score-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.health-score-main {
+  font-size: 2.35rem;
+  font-weight: 900;
+  line-height: 1.05;
+  letter-spacing: -0.03em;
+}
+
+.health-score-max {
+  font-size: 1.05rem;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+
+.health-progress-track {
+  height: 10px;
+  border-radius: 999px;
+  background: var(--bg-surface-3);
+  overflow: hidden;
+}
+
+.health-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.2s ease;
+}
+
+.health-progress-fill.tone-optimal { background: var(--state-optimal); }
+.health-progress-fill.tone-blue { background: var(--accent-blue); }
+.health-progress-fill.tone-surplus { background: var(--state-surplus); }
+.health-progress-fill.tone-gap { background: var(--state-gap); }
+.health-progress-fill.tone-neutral { background: var(--text-muted); }
+
+.health-breakdown-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.health-mini-tile {
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.health-mini-val {
+  font-size: 0.96rem;
+  font-weight: 800;
+  color: var(--text-primary);
+}
+
+.health-deductions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.health-deduction-btn {
+  width: 100%;
+  min-height: var(--tap-min);
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-2);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 0.85rem;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.health-deduction-btn:active {
+  transform: scale(0.985);
+}
+
+.health-deduction-arrow {
+  color: var(--accent-blue);
+  font-weight: 800;
+  flex-shrink: 0;
+}
+
+/* Annual Budget & Saved EUR */
+.budget-edit-btn {
+  padding: 8px 12px;
+  font-size: 0.84rem;
+  flex-shrink: 0;
+}
+
+.budget-editor-box {
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.budget-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.budget-cell-wide {
+  grid-column: 1 / -1;
+}
+
+.saved-accent-box {
+  background: linear-gradient(135deg, rgba(52, 211, 153, 0.2) 0%, rgba(13, 38, 30, 0.92) 100%);
+  border: 1px solid var(--state-optimal);
+  border-radius: var(--radius-md);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.saved-accent-label {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: #bbf7d0;
+}
+
+.saved-accent-value {
+  font-size: 1.55rem;
+  font-weight: 900;
+  color: var(--state-optimal);
+  letter-spacing: -0.02em;
+}
+
+.saved-accent-sub {
+  font-size: 0.8rem;
+  color: #dcfce7;
+}
+
+.saved-events-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.saved-event-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.saved-event-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.saved-event-title {
+  font-size: 0.85rem;
+  font-weight: 700;
+}
+
+.saved-event-meta {
+  font-size: 0.76rem;
+  color: var(--text-secondary);
+}
+
+.saved-event-del-btn {
+  padding: 6px 12px;
+  font-size: 0.8rem;
+  flex-shrink: 0;
+}
+
+.finance-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+}
+
+.finance-strip-item {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.finance-strip-val {
+  font-size: 0.98rem;
+  font-weight: 800;
+}
+
+.btn-save-avoided {
+  background: linear-gradient(135deg, #15803d 0%, #16a34a 100%);
+  border-color: var(--state-optimal);
+  color: #f0fdf4;
+  min-height: 48px;
+}
+
+/* In-App Target Profile Editor */
+.target-budget-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-strong);
+}
+
+.target-budget-val {
+  font-size: 1.15rem;
+  font-weight: 800;
+}
+
+.target-editor-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.target-editor-row {
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.target-editor-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.target-editor-inputs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.target-input-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.target-num-input {
+  min-height: var(--tap-min);
+  padding: 8px 10px;
+  font-weight: 700;
+  text-align: center;
+}
+
+.target-editor-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
