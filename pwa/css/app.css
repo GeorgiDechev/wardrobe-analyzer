@@ -975,3 +975,155 @@ body {
   padding: 28px 16px;
   color: var(--text-secondary);
 }
+
+/* Rapid Review Queue ("Бързо ревю") */
+.review-banner-btn {
+  width: 100%;
+  min-height: 52px;
+  padding: 12px 16px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--state-review);
+  background: linear-gradient(135deg, rgba(192, 132, 252, 0.22) 0%, rgba(56, 189, 248, 0.14) 100%);
+  color: var(--text-primary);
+  font-family: inherit;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  cursor: pointer;
+  text-align: left;
+  transition: transform 0.08s ease, border-color 0.12s ease;
+}
+
+.review-banner-btn:active {
+  transform: scale(0.985);
+}
+
+.review-banner-title {
+  font-size: 0.98rem;
+  font-weight: 800;
+  color: #f3e8ff;
+}
+
+.review-banner-cta {
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: var(--accent-blue);
+  white-space: nowrap;
+}
+
+.review-progress-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.review-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.review-back-btn {
+  min-height: 48px;
+  padding: 8px 14px;
+}
+
+.review-counter-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.review-counter-main {
+  font-size: 1.05rem;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+}
+
+.review-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.review-photo-box {
+  width: 100%;
+  min-height: 220px;
+  max-height: 340px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  color: var(--text-muted);
+}
+
+.review-photo-img {
+  width: 100%;
+  max-height: 340px;
+  object-fit: contain;
+  display: block;
+}
+
+.review-reason-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.review-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.review-actions-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.review-action-primary {
+  min-height: 54px;
+  font-size: 1rem;
+}
+
+.review-action-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.review-action-btn {
+  min-height: 48px;
+}
+
+.review-done-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+  padding: 28px 16px;
+}
+
+.review-done-icon {
+  width: 64px;
+  height: 64px;
+  border-radius: 50%;
+  background: var(--state-optimal-bg);
+  border: 1px solid var(--state-optimal);
+  color: var(--state-optimal);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.review-done-title {
+  font-size: 1.2rem;
+}

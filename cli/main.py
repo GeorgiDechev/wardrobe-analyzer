@@ -345,6 +345,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional override for data root directory (default: data).",
     )
 
+    stats_parser = subparsers.add_parser(
+        "stats",
+        help="Print read-only JSON statistics from local SQLite without creating/mutating the DB.",
+    )
+    stats_parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help="Optional override for data root directory (default: data).",
+    )
+
     return parser
 
 
@@ -442,6 +453,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     sort_keys=True,
                 )
             )
+            return 0
+
+        if args.command == "stats":
+            db = WardrobeDB(db_path)
+            report = db.get_stats()
+            print(json.dumps(report, indent=2, sort_keys=True))
             return 0
 
     except (ConfigError, VisionProviderError, BundleError) as exc:

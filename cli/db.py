@@ -8,7 +8,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from cli.schemas import Garment, ReviewState, utc_now_iso
+from cli.schemas import (
+    VALID_REVIEW_STATES,
+    VALID_STATUSES,
+    Garment,
+    ReviewState,
+    utc_now_iso,
+)
 
 GARMENTS_SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
@@ -368,3 +374,88 @@ class WardrobeDB:
                     inserted += 1
 
         return MergeCounts(updated=updated, inserted=inserted)
+
+    def get_stats(self) -> dict[str, object]:
+        """Return read-only aggregate statistics without creating or mutating SQLite.
+
+        Fail-closed behavior: when the database file does not exist, returns a clean
+        canonical report with ``db_exists: False`` and zeroed counters without creating
+        any directory or empty database file.
+        """
+        by_status: dict[str, int] = {status: 0 for status in VALID_STATUSES}
+        by_review_state: dict[str, int] = {state: 0 for state in VALID_REVIEW_STATES}
+        by_category: dict[str, int] = {}
+        review_reasons: dict[str, int] = {}
+
+        if not self.db_path.is_file():
+            return {
+                "db_exists": False,
+                "total_garments": 0,
+                "by_status": by_status,
+                "by_review_state": by_review_state,
+                "by_category": by_category,
+                "review_reasons": review_reasons,
+            }
+
+        ro_uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(ro_uri, uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            table_exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='garments'"
+            ).fetchone()
+            if table_exists is None:
+                return {
+                    "db_exists": True,
+                    "total_garments": 0,
+                    "by_status": by_status,
+                    "by_review_state": by_review_state,
+                    "by_category": by_category,
+                    "review_reasons": review_reasons,
+                }
+
+            total_row = conn.execute("SELECT COUNT(*) AS cnt FROM garments").fetchone()
+            total_garments = int(total_row["cnt"]) if total_row is not None else 0
+
+            for row in conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM garments GROUP BY status"
+            ).fetchall():
+                by_status[str(row["status"])] = int(row["cnt"])
+
+            for row in conn.execute(
+                "SELECT review_state, COUNT(*) AS cnt FROM garments GROUP BY review_state"
+            ).fetchall():
+                by_review_state[str(row["review_state"])] = int(row["cnt"])
+
+            for row in conn.execute(
+                """
+                SELECT category, COUNT(*) AS cnt
+                FROM garments
+                GROUP BY category
+                ORDER BY category ASC
+                """
+            ).fetchall():
+                by_category[str(row["category"])] = int(row["cnt"])
+
+            for row in conn.execute(
+                """
+                SELECT COALESCE(NULLIF(TRIM(review_reason), ''), 'unknown') AS reason,
+                       COUNT(*) AS cnt
+                FROM garments
+                WHERE review_state = 'needs_review'
+                GROUP BY reason
+                ORDER BY reason ASC
+                """
+            ).fetchall():
+                review_reasons[str(row["reason"])] = int(row["cnt"])
+
+            return {
+                "db_exists": True,
+                "total_garments": total_garments,
+                "by_status": by_status,
+                "by_review_state": by_review_state,
+                "by_category": by_category,
+                "review_reasons": review_reasons,
+            }
+        finally:
+            conn.close()

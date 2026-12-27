@@ -11,6 +11,7 @@ import { renderCaptureView } from "./ui/capture_view.js";
 import { renderDataView } from "./ui/data_view.js";
 import { renderInventoryView } from "./ui/inventory_view.js";
 import { renderMatrixView } from "./ui/matrix_view.js";
+import { renderReviewView } from "./ui/review_view.js";
 import { renderShoppingView } from "./ui/shopping_view.js";
 
 const DEFAULT_FILTERS = Object.freeze({
@@ -120,6 +121,12 @@ function renderActiveView({ preserveFocusId = null } = {}) {
       dbApi,
       actions,
     });
+  } else if (state.activeTab === "review") {
+    activeViewCleanup = renderReviewView(viewRoot, {
+      garments: state.garments,
+      dbApi,
+      actions,
+    });
   }
 
   if (preserveFocusId) {
@@ -132,7 +139,7 @@ function renderActiveView({ preserveFocusId = null } = {}) {
   }
 }
 
-async function reloadData({ toast = null, toastType = "info", switchToTab = null } = {}) {
+async function syncDataInBackground() {
   const [garments, targetProfile, mediaCount, meta] = await Promise.all([
     dbApi.getAllGarments(),
     dbApi.getTargetProfile(),
@@ -145,6 +152,11 @@ async function reloadData({ toast = null, toastType = "info", switchToTab = null
   state.mediaCount = mediaCount;
   state.meta = meta;
   state.analysis = analyzeWardrobe(garments, targetProfile);
+  updateHeaderSummary();
+}
+
+async function reloadData({ toast = null, toastType = "info", switchToTab = null } = {}) {
+  await syncDataInBackground();
 
   if (switchToTab) {
     state.activeTab = switchToTab;
@@ -173,6 +185,12 @@ const actions = {
   clearCapturePrefill() {
     state.capturePrefill = null;
   },
+  openReviewQueue() {
+    state.capturePrefill = null;
+    state.activeTab = "review";
+    renderActiveView();
+    window.scrollTo({ top: 0, behavior: "instant" });
+  },
   openInventoryReviewOnly() {
     state.filters = { ...DEFAULT_FILTERS, reviewOnly: true };
     state.activeTab = "inventory";
@@ -187,6 +205,7 @@ const actions = {
     state.filters = { ...DEFAULT_FILTERS };
     renderActiveView();
   },
+  syncDataInBackground,
   reloadData,
   showToast,
 };
