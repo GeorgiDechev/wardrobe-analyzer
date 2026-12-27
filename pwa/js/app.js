@@ -28,6 +28,15 @@ const DEFAULT_FILTERS = Object.freeze({
 const state = {
   activeTab: "matrix",
   matrixSubView: "gap",
+  shoppingSubView: "list",
+  inventorySubView: "inventory",
+  antiImpulseDraft: {
+    category: "tshirt",
+    season: "all_season",
+    color_primary: "black",
+    style: "casual",
+    price_eur: "",
+  },
   garments: [],
   targetProfile: null,
   mediaCount: 0,
@@ -146,12 +155,19 @@ function renderActiveView({ preserveFocusId = null } = {}) {
   } else if (state.activeTab === "shopping") {
     activeViewCleanup = renderShoppingView(viewRoot, {
       analysis: state.analysis,
+      garments: state.garments,
+      targetProfile: state.targetProfile,
+      subView: state.shoppingSubView,
+      antiImpulseDraft: state.antiImpulseDraft,
+      dbApi,
       actions,
     });
   } else if (state.activeTab === "inventory") {
     activeViewCleanup = renderInventoryView(viewRoot, {
       garments: state.garments,
       filters: state.filters,
+      subView: state.inventorySubView,
+      meta: state.meta,
       dbApi,
       modalRoot,
       actions,
@@ -235,8 +251,33 @@ const actions = {
     state.matrixSubView = subView === "economics" ? "economics" : "gap";
     renderActiveView();
   },
-  openCaptureWithPrefill({ category, season }) {
-    state.capturePrefill = { category, season };
+  setShoppingSubView(subView) {
+    state.shoppingSubView = subView === "anti_impulse" ? "anti_impulse" : "list";
+    renderActiveView();
+  },
+  setInventorySubView(subView) {
+    state.inventorySubView = subView === "packing" ? "packing" : "inventory";
+    renderActiveView();
+  },
+  updateAntiImpulseDraft(patch) {
+    state.antiImpulseDraft = { ...state.antiImpulseDraft, ...patch };
+  },
+  openCaptureWithPrefill({
+    category,
+    season,
+    color_primary = "",
+    style = "",
+    purchase_price_eur = null,
+    source = "shopping",
+  }) {
+    state.capturePrefill = {
+      category,
+      season,
+      color_primary,
+      style,
+      purchase_price_eur,
+      source,
+    };
     state.activeTab = "capture";
     renderActiveView();
     window.scrollTo({ top: 0, behavior: "instant" });
@@ -251,6 +292,7 @@ const actions = {
     window.scrollTo({ top: 0, behavior: "instant" });
   },
   openInventoryReviewOnly() {
+    state.inventorySubView = "inventory";
     state.filters = { ...DEFAULT_FILTERS, reviewOnly: true };
     state.activeTab = "inventory";
     renderActiveView();

@@ -20,6 +20,7 @@ import {
   utcNowIso,
   validateGarment,
 } from "../schema.js";
+import { renderPackingView } from "./packing_view.js";
 
 function escapeHtml(value) {
   return String(value)
@@ -71,10 +72,61 @@ function formatLastWornSummary(lastWornAt) {
   return String(lastWornAt).slice(0, 10);
 }
 
+function renderInventorySegmentedHtml(activeSubView) {
+  return `
+    <div class="segmented-control" role="tablist" aria-label="Изглед на Гардероб">
+      <button
+        type="button"
+        role="tab"
+        class="segmented-btn ${activeSubView === "inventory" ? "active" : ""}"
+        data-inventory-subview="inventory"
+        aria-selected="${activeSubView === "inventory" ? "true" : "false"}"
+      >
+        Инвентар
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="segmented-btn ${activeSubView === "packing" ? "active" : ""}"
+        data-inventory-subview="packing"
+        aria-selected="${activeSubView === "packing" ? "true" : "false"}"
+      >
+        Раница
+      </button>
+    </div>
+  `;
+}
+
+function wireInventorySubViewSwitch(container, activeSubView, actions) {
+  container.querySelectorAll("[data-inventory-subview]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const nextSubView = btn.getAttribute("data-inventory-subview");
+      if (nextSubView && nextSubView !== activeSubView) {
+        actions.setInventorySubView(nextSubView);
+      }
+    });
+  });
+}
+
 export function renderInventoryView(
   container,
-  { garments, filters, dbApi, modalRoot, actions },
+  { garments, filters, subView = "inventory", meta = {}, dbApi, modalRoot, actions },
 ) {
+  const activeSubView = subView === "packing" ? "packing" : "inventory";
+  const segmentedHtml = renderInventorySegmentedHtml(activeSubView);
+
+  if (activeSubView === "packing") {
+    const packingCleanup = renderPackingView(container, {
+      headerHtml: segmentedHtml,
+      garments,
+      meta,
+      dbApi,
+      actions,
+    });
+    wireInventorySubViewSwitch(container, activeSubView, actions);
+    return packingCleanup;
+  }
+
   const activeObjectUrls = new Set();
   let disposed = false;
 
@@ -251,6 +303,7 @@ export function renderInventoryView(
       : "";
 
   container.innerHTML = `
+    ${segmentedHtml}
     ${reviewBannerHtml}
     <section class="card filter-panel">
       <div class="section-header" style="margin-bottom: 0;">
@@ -297,6 +350,8 @@ export function renderInventoryView(
 
     ${cardsHtml}
   `;
+
+  wireInventorySubViewSwitch(container, activeSubView, actions);
 
   const openReviewQueueBtn = container.querySelector('[data-action="open-review-queue"]');
   if (openReviewQueueBtn) {

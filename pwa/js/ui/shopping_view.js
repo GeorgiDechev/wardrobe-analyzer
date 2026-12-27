@@ -1,9 +1,13 @@
 /**
- * Shopping Tab ("Пазар"): EUR Shopping List sorted by largest deficit/budget + "+ Купих го" prefill.
+ * Shopping Tab ("Пазар"):
+ *   - Segmented switch: [Списък EUR] | [Anti-Impulse] (default: Списък EUR)
+ *   - EUR Shopping List sorted by largest deficit/budget + "+ Купих го" prefill
+ *   - Anti-Impulse Store Check delegated to `anti_impulse_view.js`
  */
 
 import { formatEur } from "../engine.js";
 import { CATEGORY_LABELS, SEASON_LABELS } from "../schema.js";
+import { renderAntiImpulseView } from "./anti_impulse_view.js";
 
 function escapeHtml(value) {
   return String(value)
@@ -14,7 +18,70 @@ function escapeHtml(value) {
     .replaceAll("'", "&#39;");
 }
 
-export function renderShoppingView(container, { analysis, actions }) {
+function renderShoppingSegmentedHtml(activeSubView) {
+  return `
+    <div class="segmented-control" role="tablist" aria-label="Изглед на Пазар">
+      <button
+        type="button"
+        role="tab"
+        class="segmented-btn ${activeSubView === "list" ? "active" : ""}"
+        data-shopping-subview="list"
+        aria-selected="${activeSubView === "list" ? "true" : "false"}"
+      >
+        Списък EUR
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="segmented-btn ${activeSubView === "anti_impulse" ? "active" : ""}"
+        data-shopping-subview="anti_impulse"
+        aria-selected="${activeSubView === "anti_impulse" ? "true" : "false"}"
+      >
+        Anti-Impulse
+      </button>
+    </div>
+  `;
+}
+
+function wireShoppingSubViewSwitch(container, activeSubView, actions) {
+  container.querySelectorAll("[data-shopping-subview]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const nextSubView = btn.getAttribute("data-shopping-subview");
+      if (nextSubView && nextSubView !== activeSubView) {
+        actions.setShoppingSubView(nextSubView);
+      }
+    });
+  });
+}
+
+export function renderShoppingView(
+  container,
+  {
+    analysis,
+    garments = [],
+    targetProfile = null,
+    subView = "list",
+    antiImpulseDraft = null,
+    dbApi = null,
+    actions,
+  },
+) {
+  const activeSubView = subView === "anti_impulse" ? "anti_impulse" : "list";
+  const segmentedHtml = renderShoppingSegmentedHtml(activeSubView);
+
+  if (activeSubView === "anti_impulse") {
+    const cleanup = renderAntiImpulseView(container, {
+      headerHtml: segmentedHtml,
+      garments,
+      targetProfile,
+      draft: antiImpulseDraft,
+      dbApi,
+      actions,
+    });
+    wireShoppingSubViewSwitch(container, activeSubView, actions);
+    return cleanup;
+  }
+
   const { kpi, shoppingList } = analysis;
 
   const listHtml =
@@ -62,6 +129,8 @@ export function renderShoppingView(container, { analysis, actions }) {
       `;
 
   container.innerHTML = `
+    ${segmentedHtml}
+
     <section class="budget-hero">
       <span class="kpi-label">Общ бюджет за попълване (EUR)</span>
       <div class="budget-amount">${escapeHtml(formatEur(kpi.total_shopping_budget_eur))}</div>
@@ -73,11 +142,13 @@ export function renderShoppingView(container, { analysis, actions }) {
     ${listHtml}
   `;
 
+  wireShoppingSubViewSwitch(container, activeSubView, actions);
+
   container.querySelectorAll("[data-buy-category]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const category = btn.getAttribute("data-buy-category");
       const season = btn.getAttribute("data-buy-season");
-      actions.openCaptureWithPrefill({ category, season });
+      actions.openCaptureWithPrefill({ category, season, source: "shopping" });
     });
   });
 

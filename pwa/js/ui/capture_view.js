@@ -30,17 +30,23 @@ function escapeHtml(value) {
 }
 
 export function renderCaptureView(container, { prefill, dbApi, actions }) {
+  const hasPrefillPrice =
+    prefill &&
+    prefill.purchase_price_eur !== undefined &&
+    prefill.purchase_price_eur !== null &&
+    String(prefill.purchase_price_eur).trim() !== "";
+
   const draft = {
     processedImage: null,
     duplicateGarment: null,
     category: prefill && prefill.category ? prefill.category : "",
     season: prefill && prefill.season ? prefill.season : "",
-    color_primary: "",
-    style: "",
+    color_primary: prefill && prefill.color_primary ? String(prefill.color_primary) : "",
+    style: prefill && prefill.style ? prefill.style : "",
     notes: "",
-    purchase_price_eur: "",
+    purchase_price_eur: hasPrefillPrice ? String(prefill.purchase_price_eur) : "",
     purchase_date: "",
-    economicsOpen: false,
+    economicsOpen: Boolean(hasPrefillPrice),
   };
 
   let previewObjectUrl = null;
@@ -54,13 +60,31 @@ export function renderCaptureView(container, { prefill, dbApi, actions }) {
   };
 
   const paint = (errorMessage = "") => {
+    const prefillParts = [];
+    if (prefill && prefill.category) {
+      prefillParts.push(CATEGORY_LABELS[prefill.category] || prefill.category);
+    }
+    if (prefill && prefill.season) {
+      prefillParts.push(SEASON_LABELS[prefill.season] || prefill.season);
+    }
+    if (prefill && prefill.color_primary) {
+      prefillParts.push(String(prefill.color_primary));
+    }
+    if (prefill && prefill.style) {
+      prefillParts.push(STYLE_LABELS[prefill.style] || prefill.style);
+    }
+    if (hasPrefillPrice) {
+      prefillParts.push(`€${Number(prefill.purchase_price_eur).toFixed(2)}`);
+    }
+    const prefillSourceLabel =
+      prefill && prefill.source === "anti_impulse" ? "От Anti-Impulse" : "От Shopping List";
+
     const prefillBanner =
-      prefill && (prefill.category || prefill.season)
+      prefillParts.length > 0
         ? `
           <div class="status-banner ok">
-            От Shopping List: предварително избрани
-            <strong>${escapeHtml(CATEGORY_LABELS[prefill.category] || prefill.category || "")}</strong>
-            • <strong>${escapeHtml(SEASON_LABELS[prefill.season] || prefill.season || "")}</strong>
+            ${escapeHtml(prefillSourceLabel)}: предварително попълнени
+            <strong>${escapeHtml(prefillParts.join(" • "))}</strong>
           </div>
         `
         : "";
