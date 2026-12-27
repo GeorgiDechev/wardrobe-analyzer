@@ -8,6 +8,7 @@
  *   - Persists active checklist in IndexedDB `meta` under key `"active_packing_list"`
  */
 
+import { LAUNDRY_META_KEY, normalizeLaundryState } from "../laundry.js";
 import {
   CLIMATE_LABELS,
   TRIP_TYPE_LABELS,
@@ -47,6 +48,7 @@ function normalizeSavedState(saved) {
   const climate = VALID_CLIMATES.includes(opts.climate) ? opts.climate : "mild";
   const tripType = VALID_TRIP_TYPES.includes(opts.trip_type) ? opts.trip_type : "city";
   const includeRainLayer = Boolean(opts.include_rain_layer);
+  const includeLaundry = Boolean(opts.include_laundry);
 
   const items = Array.isArray(saved.items)
     ? saved.items.filter((entry) => entry && typeof entry.garment_id === "string")
@@ -61,6 +63,7 @@ function normalizeSavedState(saved) {
       climate,
       trip_type: tripType,
       include_rain_layer: includeRainLayer,
+      include_laundry: includeLaundry,
     },
     items,
     checked_ids: checkedIds,
@@ -72,13 +75,14 @@ function normalizeSavedState(saved) {
     excluded_unavailable: Array.isArray(saved.excluded_unavailable)
       ? saved.excluded_unavailable
       : [],
+    excluded_laundry: Array.isArray(saved.excluded_laundry) ? saved.excluded_laundry : [],
     generated_at: typeof saved.generated_at === "string" ? saved.generated_at : null,
   };
 }
 
 export function renderPackingView(
   container,
-  { headerHtml = "", garments, meta, dbApi, actions },
+  { headerHtml = "", garments, meta, laundryState = null, dbApi, actions },
 ) {
   const activeObjectUrls = new Set();
   let disposed = false;
@@ -95,6 +99,9 @@ export function renderPackingView(
     revokeAllUrls();
   };
 
+  const normLaundry = normalizeLaundryState(
+    laundryState || (meta ? meta[LAUNDRY_META_KEY] : null),
+  );
   const garmentById = new Map(garments.map((g) => [g.id, g]));
   const initialSaved = normalizeSavedState(meta ? meta[PACKING_META_KEY] : null);
 
@@ -105,6 +112,7 @@ export function renderPackingView(
         climate: "mild",
         trip_type: "city",
         include_rain_layer: false,
+        include_laundry: false,
       };
 
   let activePlan = initialSaved;
@@ -127,6 +135,12 @@ export function renderPackingView(
         category: entry.category,
         color_primary: entry.color_primary,
         status: entry.status,
+      })),
+      excluded_laundry: (planObj.excluded_laundry || []).map((entry) => ({
+        slot_label: entry.slot_label,
+        garment_id: entry.garment_id,
+        category: entry.category,
+        color_primary: entry.color_primary,
       })),
       generated_at: planObj.generated_at,
     };
@@ -235,6 +249,35 @@ export function renderPackingView(
         `
         : "";
 
+    const excludedLaundryHtml =
+      activePlan.excluded_laundry && activePlan.excluded_laundry.length > 0
+        ? `
+          <section class="card packing-laundry-card action-stack">
+            <div class="section-header" style="margin-bottom: 0;">
+              <div>
+                <h3 class="section-title text-surplus">В коша за пране — пусни пералня преди пътуването!</h3>
+                <p class="section-hint">Тези подходящи дрехи са изключени, защото са в коша за пране</p>
+              </div>
+              <span class="pill pill-laundry">${activePlan.excluded_laundry.length} бр.</span>
+            </div>
+            <ul class="verdict-reasons">
+              ${activePlan.excluded_laundry
+                .map((entry) => {
+                  const g = garmentById.get(entry.garment_id);
+                  const catKey = g ? g.category : entry.category;
+                  const colorVal = g ? g.color_primary : entry.color_primary;
+                  const catLabel = CATEGORY_LABELS[catKey] || catKey || "Дреха";
+                  return `<li><strong>${escapeHtml(entry.slot_label)}</strong>: ${escapeHtml(catLabel)} (${escapeHtml(colorVal || "")})</li>`;
+                })
+                .join("")}
+            </ul>
+            <button type="button" class="btn btn-full" data-pack-include-laundry-now>
+              Включи дрехи от коша (ще ги изпера преди пътуването)
+            </button>
+          </section>
+        `
+        : "";
+
     const checklistHtml =
       totalItems === 0
         ? `
@@ -323,6 +366,7 @@ export function renderPackingView(
       </section>
 
       ${missingHtml}
+      ${excludedLaundryHtml}
       ${unavailableHtml}
       ${checklistHtml}
     `;
@@ -440,6 +484,21 @@ export function renderPackingView(
           >
         </label>
 
+        <label class="toggle-row">
+          <span>
+            <strong>Включи дрехи от коша</strong>
+            <span class="section-hint" style="display:block; margin: 2px 0 0;">
+              Ще ги изпера преди пътуването
+            </span>
+          </span>
+          <input
+            id="pack-include-laundry-toggle"
+            type="checkbox"
+            class="toggle-checkbox"
+            ${options.include_laundry ? "checked" : ""}
+          >
+        </label>
+
         <button type="button" id="pack-generate-btn" class="btn btn-primary btn-full">
           Генерирай капсула за раница
         </button>
@@ -536,46 +595,63 @@ export function renderPackingView(
       });
     }
 
-    const generateBtn = container.querySelector("#pack-generate-btn");
-    if (generateBtn) {
-      generateBtn.addEventListener("click", async () => {
-        try {
-          const capsule = generateCarryOnCapsule(options, garments);
-          checkedSet.clear();
-          activePlan = {
-            options: { ...capsule.config },
-            items: capsule.items.map((entry) => ({
-              garment_id: entry.garment.id,
-              slot_label: entry.slot_label,
-              transit_wear: entry.transit_wear,
-            })),
-            checked_ids: [],
-            cohesion_score_pct: capsule.cohesion_score_pct,
-            missing_slots: capsule.missing_slots,
-            excluded_unavailable: capsule.excluded_unavailable.map((entry) => ({
-              slot_label: entry.slot_label,
-              garment_id: entry.garment.id,
-              category: entry.garment.category,
-              color_primary: entry.garment.color_primary,
-              status: entry.garment.status,
-            })),
-            generated_at: utcNowIso(),
-          };
-          await persistPlan(activePlan);
-          refreshResultOnly();
-          actions.showToast(
-            `Генерирана капсула: ${capsule.total_items} дрехи${
-              capsule.cohesion_score_pct !== null
-                ? ` (${capsule.cohesion_score_pct}% кохезия)`
-                : ""
-            }.`,
-            "success",
-          );
-        } catch (err) {
-          actions.showToast(`Грешка при генериране на капсула: ${err.message}`, "error");
-        }
+    const laundryToggle = container.querySelector("#pack-include-laundry-toggle");
+    if (laundryToggle) {
+      laundryToggle.addEventListener("change", (event) => {
+        options.include_laundry = Boolean(event.target.checked);
       });
     }
+
+    const generateAndPersist = async () => {
+      try {
+        const capsule = generateCarryOnCapsule(options, garments, normLaundry);
+        checkedSet.clear();
+        activePlan = {
+          options: { ...capsule.config },
+          items: capsule.items.map((entry) => ({
+            garment_id: entry.garment.id,
+            slot_label: entry.slot_label,
+            transit_wear: entry.transit_wear,
+          })),
+          checked_ids: [],
+          cohesion_score_pct: capsule.cohesion_score_pct,
+          missing_slots: capsule.missing_slots,
+          excluded_unavailable: capsule.excluded_unavailable.map((entry) => ({
+            slot_label: entry.slot_label,
+            garment_id: entry.garment.id,
+            category: entry.garment.category,
+            color_primary: entry.garment.color_primary,
+            status: entry.garment.status,
+          })),
+          excluded_laundry: (capsule.excluded_laundry || []).map((entry) => ({
+            slot_label: entry.slot_label,
+            garment_id: entry.garment.id,
+            category: entry.garment.category,
+            color_primary: entry.garment.color_primary,
+          })),
+          generated_at: utcNowIso(),
+        };
+        await persistPlan(activePlan);
+        refreshResultOnly();
+        actions.showToast(
+          `Генерирана капсула: ${capsule.total_items} дрехи${
+            capsule.cohesion_score_pct !== null
+              ? ` (${capsule.cohesion_score_pct}% кохезия)`
+              : ""
+          }.`,
+          "success",
+        );
+      } catch (err) {
+        actions.showToast(`Грешка при генериране на капсула: ${err.message}`, "error");
+      }
+    };
+
+    const generateBtn = container.querySelector("#pack-generate-btn");
+    if (generateBtn) {
+      generateBtn.addEventListener("click", generateAndPersist);
+    }
+
+    container._generatePackingPlan = generateAndPersist;
   };
 
   const wireChecklistEvents = (scopeEl) => {
@@ -593,6 +669,20 @@ export function renderPackingView(
         refreshResultOnly();
       });
     });
+
+    const includeLaundryNowBtn = scopeEl.querySelector("[data-pack-include-laundry-now]");
+    if (includeLaundryNowBtn) {
+      includeLaundryNowBtn.addEventListener("click", async () => {
+        options.include_laundry = true;
+        const laundryToggle = container.querySelector("#pack-include-laundry-toggle");
+        if (laundryToggle) {
+          laundryToggle.checked = true;
+        }
+        if (typeof container._generatePackingPlan === "function") {
+          await container._generatePackingPlan();
+        }
+      });
+    }
 
     const clearBtn = scopeEl.querySelector("[data-pack-clear-checks]");
     if (clearBtn) {

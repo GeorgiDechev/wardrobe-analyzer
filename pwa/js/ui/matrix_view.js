@@ -7,6 +7,12 @@
 
 import { decrementWear, logWear } from "../economics.js";
 import { formatEur } from "../engine.js";
+import {
+  LAUNDRY_META_KEY,
+  normalizeLaundryState,
+  recordWearInLaundry,
+  revertWearInLaundry,
+} from "../laundry.js";
 import { CATEGORY_LABELS, SEASON_LABELS, utcNowIso, validateGarment } from "../schema.js";
 
 function escapeHtml(value) {
@@ -264,16 +270,20 @@ function renderEconomicsSubView(container, { economics, dbApi, actions }) {
     });
   });
 
-  // Wire Dust Detector 1-tap "Облякох днес" (with Undo)
+  // Wire Dust Detector 1-tap "Облякох днес" (with Undo & Smart Laundry sync)
   container.querySelectorAll("[data-dust-wear]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const garmentId = btn.getAttribute("data-dust-wear");
       const entry = safeEcon.dust_items.find((item) => item.garment.id === garmentId);
       if (!entry) return;
       const previousLastWornAt = entry.garment.last_worn_at;
+      const nowIso = utcNowIso();
       try {
-        const worn = logWear(entry.garment, utcNowIso());
+        const worn = logWear(entry.garment, nowIso);
+        const currentLaundry = normalizeLaundryState(await dbApi.getMeta(LAUNDRY_META_KEY));
+        const { nextState, previousEntry } = recordWearInLaundry(currentLaundry, worn, nowIso);
         await dbApi.putGarment(worn);
+        await dbApi.setMeta(LAUNDRY_META_KEY, nextState);
         const catLabel = CATEGORY_LABELS[worn.category] || worn.category;
         await actions.reloadData({
           toast: `${catLabel}: записано носене (+1). Извадена от Dust Detector.`,
@@ -283,7 +293,10 @@ function renderEconomicsSubView(container, { economics, dbApi, actions }) {
             onAction: async () => {
               const latest = (await dbApi.getGarmentById(worn.id)) || worn;
               const reverted = decrementWear(latest, previousLastWornAt, utcNowIso());
+              const latestLaundry = normalizeLaundryState(await dbApi.getMeta(LAUNDRY_META_KEY));
+              const revertedLaundry = revertWearInLaundry(latestLaundry, worn.id, previousEntry);
               await dbApi.putGarment(reverted);
+              await dbApi.setMeta(LAUNDRY_META_KEY, revertedLaundry);
               await actions.reloadData({
                 toast: `Отменено носене за ${catLabel}.`,
                 toastType: "info",

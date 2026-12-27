@@ -8,6 +8,15 @@
 
 import { calculateCostPerWear, decrementWear, logWear } from "../economics.js";
 import {
+  LAUNDRY_META_KEY,
+  isGarmentInLaundry,
+  normalizeLaundryState,
+  pruneLaundryState,
+  recordWearInLaundry,
+  revertWearInLaundry,
+  toggleLaundryManual,
+} from "../laundry.js";
+import {
   CATEGORY_LABELS,
   REVIEW_STATE_LABELS,
   SEASON_LABELS,
@@ -20,6 +29,11 @@ import {
   utcNowIso,
   validateGarment,
 } from "../schema.js";
+import {
+  openLaundryModal,
+  renderLaundryBannerHtml,
+  renderOutfitView,
+} from "./outfit_view.js";
 import { renderPackingView } from "./packing_view.js";
 
 function escapeHtml(value) {
@@ -74,7 +88,7 @@ function formatLastWornSummary(lastWornAt) {
 
 function renderInventorySegmentedHtml(activeSubView) {
   return `
-    <div class="segmented-control" role="tablist" aria-label="Изглед на Гардероб">
+    <div class="segmented-control segmented-control-3" role="tablist" aria-label="Изглед на Гардероб">
       <button
         type="button"
         role="tab"
@@ -83,6 +97,15 @@ function renderInventorySegmentedHtml(activeSubView) {
         aria-selected="${activeSubView === "inventory" ? "true" : "false"}"
       >
         Инвентар
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="segmented-btn ${activeSubView === "outfits" ? "active" : ""}"
+        data-inventory-subview="outfits"
+        aria-selected="${activeSubView === "outfits" ? "true" : "false"}"
+      >
+        Визии
       </button>
       <button
         type="button"
@@ -110,16 +133,44 @@ function wireInventorySubViewSwitch(container, activeSubView, actions) {
 
 export function renderInventoryView(
   container,
-  { garments, filters, subView = "inventory", meta = {}, dbApi, modalRoot, actions },
+  {
+    garments,
+    filters,
+    subView = "inventory",
+    meta = {},
+    laundryState = null,
+    savedOutfits = [],
+    outfitDraft = null,
+    dbApi,
+    modalRoot,
+    actions,
+  },
 ) {
-  const activeSubView = subView === "packing" ? "packing" : "inventory";
+  const activeSubView =
+    subView === "packing" || subView === "outfits" ? subView : "inventory";
+  const normLaundry = normalizeLaundryState(laundryState || meta[LAUNDRY_META_KEY]);
   const segmentedHtml = renderInventorySegmentedHtml(activeSubView);
+
+  if (activeSubView === "outfits") {
+    const outfitCleanup = renderOutfitView(container, {
+      headerHtml: segmentedHtml,
+      garments,
+      laundryState: normLaundry,
+      savedOutfits,
+      outfitDraft,
+      dbApi,
+      modalRoot,
+      actions,
+    });
+    return outfitCleanup;
+  }
 
   if (activeSubView === "packing") {
     const packingCleanup = renderPackingView(container, {
       headerHtml: segmentedHtml,
       garments,
       meta,
+      laundryState: normLaundry,
       dbApi,
       actions,
     });
@@ -245,9 +296,13 @@ export function renderInventoryView(
                 `;
               }).join("");
 
+              const inLaundry = g.status === "active" && isGarmentInLaundry(normLaundry, g.id);
+              const laundryBadge = inLaundry
+                ? `<span class="pill pill-laundry">В коша</span>`
+                : "";
               const wearBadgeHtml =
                 g.status === "active"
-                  ? `<div class="garment-wear-row"><span class="pill pill-wear">${escapeHtml(formatWearCpwBadge(g))}</span></div>`
+                  ? `<div class="garment-wear-row"><span class="pill pill-wear">${escapeHtml(formatWearCpwBadge(g))}</span>${laundryBadge}</div>`
                   : "";
               const wearActionHtml =
                 g.status === "active"
@@ -304,6 +359,7 @@ export function renderInventoryView(
 
   container.innerHTML = `
     ${segmentedHtml}
+    ${renderLaundryBannerHtml(normLaundry, garments)}
     ${reviewBannerHtml}
     <section class="card filter-panel">
       <div class="section-header" style="margin-bottom: 0;">
@@ -353,6 +409,19 @@ export function renderInventoryView(
 
   wireInventorySubViewSwitch(container, activeSubView, actions);
 
+  const openLaundryBtn = container.querySelector('[data-action="open-laundry-modal"]');
+  if (openLaundryBtn) {
+    openLaundryBtn.addEventListener("click", () => {
+      openLaundryModal({
+        garments,
+        laundryState: normLaundry,
+        dbApi,
+        modalRoot,
+        actions,
+      });
+    });
+  }
+
   const openReviewQueueBtn = container.querySelector('[data-action="open-review-queue"]');
   if (openReviewQueueBtn) {
     openReviewQueueBtn.addEventListener("click", () => {
@@ -390,7 +459,7 @@ export function renderInventoryView(
     });
   }
 
-  // Wire 1-tap wear logging ("Облякох днес (+1)") with Undo toast
+  // Wire 1-tap wear logging ("Облякох днес (+1)") with Undo toast & Smart Laundry sync
   container.querySelectorAll("[data-log-wear]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const garmentId = btn.getAttribute("data-log-wear");
@@ -399,19 +468,35 @@ export function renderInventoryView(
         return;
       }
       const previousLastWornAt = target.last_worn_at;
+      const nowIso = utcNowIso();
       try {
-        const worn = logWear(target, utcNowIso());
+        const worn = logWear(target, nowIso);
+        const currentLaundry = normalizeLaundryState(await dbApi.getMeta(LAUNDRY_META_KEY));
+        const { nextState, movedToLaundry, previousEntry } = recordWearInLaundry(
+          currentLaundry,
+          worn,
+          nowIso,
+        );
         await dbApi.putGarment(worn);
+        await dbApi.setMeta(LAUNDRY_META_KEY, nextState);
         const catLabel = CATEGORY_LABELS[worn.category] || worn.category;
+        const laundrySuffix = movedToLaundry ? " · В коша за пране" : "";
         await actions.reloadData({
-          toast: `${catLabel}: ${formatWearCpwBadge(worn)}`,
+          toast: `${catLabel}: ${formatWearCpwBadge(worn)}${laundrySuffix}`,
           toastType: "success",
           toastAction: {
             actionLabel: "Отмени",
             onAction: async () => {
               const latest = (await dbApi.getGarmentById(worn.id)) || worn;
               const reverted = decrementWear(latest, previousLastWornAt, utcNowIso());
+              const latestLaundry = normalizeLaundryState(await dbApi.getMeta(LAUNDRY_META_KEY));
+              const revertedLaundry = revertWearInLaundry(
+                latestLaundry,
+                worn.id,
+                previousEntry,
+              );
               await dbApi.putGarment(reverted);
+              await dbApi.setMeta(LAUNDRY_META_KEY, revertedLaundry);
               await actions.reloadData({
                 toast: `Отменено носене за ${catLabel}.`,
                 toastType: "info",
@@ -441,6 +526,11 @@ export function renderInventoryView(
           updated_at: utcNowIso(),
         });
         await dbApi.putGarment(updated);
+        if (nextStatus !== "active") {
+          const currentLaundry = normalizeLaundryState(await dbApi.getMeta(LAUNDRY_META_KEY));
+          const updatedList = garments.map((item) => (item.id === updated.id ? updated : item));
+          await dbApi.setMeta(LAUNDRY_META_KEY, pruneLaundryState(currentLaundry, updatedList));
+        }
         await actions.reloadData({
           toast: `Статусът е сменен на „${STATUS_LABELS[nextStatus]}“.`,
           toastType: "success",
@@ -457,7 +547,7 @@ export function renderInventoryView(
       const garmentId = btn.getAttribute("data-open-detail");
       const target = garments.find((item) => item.id === garmentId);
       if (target) {
-        openDetailModal(target, { dbApi, modalRoot, actions });
+        openDetailModal(target, { laundryState: normLaundry, garments, dbApi, modalRoot, actions });
       }
     });
   });
@@ -491,9 +581,11 @@ export function renderInventoryView(
   return cleanup;
 }
 
-function openDetailModal(garment, { dbApi, modalRoot, actions }) {
+function openDetailModal(garment, { laundryState, garments, dbApi, modalRoot, actions }) {
   let modalObjectUrl = null;
   let modalClosed = false;
+  const initiallyInLaundry =
+    garment.status === "active" && isGarmentInLaundry(laundryState, garment.id);
 
   const closeModal = () => {
     modalClosed = true;
@@ -628,6 +720,19 @@ function openDetailModal(garment, { dbApi, modalRoot, actions }) {
 
         <div class="action-stack">
           ${
+            garment.status === "active"
+              ? `
+                <button
+                  type="button"
+                  class="btn ${initiallyInLaundry ? "btn-wear" : ""} btn-full"
+                  data-toggle-laundry-manual
+                >
+                  ${initiallyInLaundry ? "Извади от коша за пране (Изпрана)" : "Сложи в коша за пране"}
+                </button>
+              `
+              : ""
+          }
+          ${
             garment.review_state === "needs_review"
               ? `<button type="button" class="btn btn-primary btn-full" data-confirm-ok>Потвърди (OK) и запази</button>`
               : ""
@@ -734,6 +839,11 @@ function openDetailModal(garment, { dbApi, modalRoot, actions }) {
         updated_at: utcNowIso(),
       });
       await dbApi.putGarment(updated);
+      if (updated.status !== "active" && Array.isArray(garments)) {
+        const currentLaundry = normalizeLaundryState(await dbApi.getMeta(LAUNDRY_META_KEY));
+        const updatedList = garments.map((item) => (item.id === updated.id ? updated : item));
+        await dbApi.setMeta(LAUNDRY_META_KEY, pruneLaundryState(currentLaundry, updatedList));
+      }
       closeModal();
       await actions.reloadData({
         toast: markOk ? "Дрехата е потвърдена (OK) и запазена." : "Промените са запазени.",
@@ -748,6 +858,32 @@ function openDetailModal(garment, { dbApi, modalRoot, actions }) {
     event.preventDefault();
     saveChanges({ markOk: false });
   });
+
+  const toggleLaundryBtn = modalRoot.querySelector("[data-toggle-laundry-manual]");
+  if (toggleLaundryBtn) {
+    toggleLaundryBtn.addEventListener("click", async () => {
+      try {
+        const currentLaundry = normalizeLaundryState(await dbApi.getMeta(LAUNDRY_META_KEY));
+        const nextInLaundry = !isGarmentInLaundry(currentLaundry, garment.id);
+        const nextLaundry = toggleLaundryManual(
+          currentLaundry,
+          garment.id,
+          nextInLaundry,
+          utcNowIso(),
+        );
+        await dbApi.setMeta(LAUNDRY_META_KEY, nextLaundry);
+        closeModal();
+        await actions.reloadData({
+          toast: nextInLaundry
+            ? "Дрехата е преместена в коша за пране."
+            : "Дрехата е извадена от коша (изпрана).",
+          toastType: "success",
+        });
+      } catch (err) {
+        actions.showToast(`Грешка при промяна на коша: ${err.message}`, "error");
+      }
+    });
+  }
 
   const confirmOkBtn = modalRoot.querySelector("[data-confirm-ok]");
   if (confirmOkBtn) {

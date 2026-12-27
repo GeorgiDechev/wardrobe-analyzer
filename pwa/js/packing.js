@@ -11,6 +11,7 @@
  */
 
 import { getColorGroup, normalizeColor, scoreColorPair } from "./color_harmony.js";
+import { isGarmentInLaundry, normalizeLaundryState } from "./laundry.js";
 import { SchemaValidationError } from "./schema.js";
 
 export const VALID_CLIMATES = Object.freeze(["cold", "mild", "warm"]);
@@ -39,6 +40,8 @@ function validateOptions(options) {
   const { days, climate, trip_type: tripType } = options;
   const includeRainLayer =
     options.include_rain_layer === undefined ? false : options.include_rain_layer;
+  const includeLaundry =
+    options.include_laundry === undefined ? false : options.include_laundry;
 
   if (typeof days !== "number" || !Number.isInteger(days) || days < 1 || days > 14) {
     throw new SchemaValidationError(
@@ -62,11 +65,16 @@ function validateOptions(options) {
     throw new SchemaValidationError("Packing options.include_rain_layer must be a boolean.");
   }
 
+  if (typeof includeLaundry !== "boolean") {
+    throw new SchemaValidationError("Packing options.include_laundry must be a boolean.");
+  }
+
   return {
     days,
     climate,
     trip_type: tripType,
     include_rain_layer: includeRainLayer,
+    include_laundry: includeLaundry,
   };
 }
 
@@ -342,22 +350,32 @@ function computeCapsuleCohesionPct(items) {
 /**
  * Generate a minimal, color-cohesive carry-on backpack capsule.
  *
- * @param {{ days: number, climate: "cold" | "mild" | "warm", trip_type: "city" | "business" | "active", include_rain_layer?: boolean }} options
+ * @param {{ days: number, climate: "cold" | "mild" | "warm", trip_type: "city" | "business" | "active", include_rain_layer?: boolean, include_laundry?: boolean }} options
  * @param {Array<object>} garments
+ * @param {object | null} [laundryState=null]
  * @returns {{
- *   config: { days: number, climate: string, trip_type: string, include_rain_layer: boolean },
+ *   config: { days: number, climate: string, trip_type: string, include_rain_layer: boolean, include_laundry: boolean },
  *   items: Array<{ slot_label: string, garment: object, transit_wear: boolean }>,
  *   total_items: number,
  *   cohesion_score_pct: number | null,
  *   missing_slots: Array<{ slot_label: string, needed: number, found: number }>,
  *   excluded_unavailable: Array<{ slot_label: string, garment: object }>,
+ *   excluded_laundry: Array<{ slot_label: string, garment: object }>,
  * }}
  */
-export function generateCarryOnCapsule(options, garments) {
+export function generateCarryOnCapsule(options, garments, laundryState = null) {
   const config = validateOptions(options);
   const safeGarments = Array.isArray(garments) ? garments : [];
+  const normLaundry = laundryState ? normalizeLaundryState(laundryState) : null;
+  const filterLaundry = Boolean(normLaundry && !config.include_laundry);
 
-  const activeGarments = safeGarments.filter((g) => g && g.status === "active");
+  const allActiveGarments = safeGarments.filter((g) => g && g.status === "active");
+  const activeGarments = filterLaundry
+    ? allActiveGarments.filter((g) => !isGarmentInLaundry(normLaundry, g.id))
+    : allActiveGarments;
+  const laundryActiveGarments = filterLaundry
+    ? allActiveGarments.filter((g) => isGarmentInLaundry(normLaundry, g.id))
+    : [];
   const unavailableGarments = safeGarments.filter(
     (g) => g && (g.status === "repair" || g.status === "declutter"),
   );
@@ -365,11 +383,13 @@ export function generateCarryOnCapsule(options, garments) {
   const slotPlan = buildSlotPlan(config);
   const usedIds = new Set();
   const excludedIds = new Set();
+  const excludedLaundryIds = new Set();
 
   const items = [];
   const selectedBottoms = [];
   const missingSlots = [];
   const excludedUnavailable = [];
+  const excludedLaundry = [];
 
   for (const slot of slotPlan) {
     const allowedSeasonSet = new Set(slot.allowedSeasons);
@@ -385,6 +405,21 @@ export function generateCarryOnCapsule(options, garments) {
         excludedUnavailable.push({
           slot_label: slot.slot_label,
           garment: unavailable,
+        });
+      }
+    }
+
+    // Collect laundry warnings for active items in the laundry basket that fit this slot
+    for (const dirty of laundryActiveGarments) {
+      if (
+        !excludedLaundryIds.has(dirty.id) &&
+        dirty.category === slot.category &&
+        allowedSeasonSet.has(dirty.season)
+      ) {
+        excludedLaundryIds.add(dirty.id);
+        excludedLaundry.push({
+          slot_label: slot.slot_label,
+          garment: dirty,
         });
       }
     }
@@ -457,6 +492,7 @@ export function generateCarryOnCapsule(options, garments) {
     cohesion_score_pct: computeCapsuleCohesionPct(items),
     missing_slots: missingSlots,
     excluded_unavailable: excludedUnavailable,
+    excluded_laundry: excludedLaundry,
   };
 }
 
