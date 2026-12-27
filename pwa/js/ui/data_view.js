@@ -46,7 +46,19 @@ export function renderDataView(
       ? `<div class="status-banner err">Още не е правен Master Backup от този телефон. Препоръчително е да експортираш след промени.</div>`
       : "";
 
+    const reviewTotalCount = garments.filter((g) => g.review_state === "needs_review").length;
+    const reviewBannerHtml =
+      reviewTotalCount > 0
+        ? `
+          <button type="button" class="review-banner-btn" data-action="open-review-queue">
+            <span class="review-banner-title">За ревю (${reviewTotalCount})</span>
+            <span class="review-banner-cta">Бърз преглед →</span>
+          </button>
+        `
+        : "";
+
     container.innerHTML = `
+      ${reviewBannerHtml}
       ${feedbackHtml}
       ${backupReminderHtml}
 
@@ -134,6 +146,13 @@ export function renderDataView(
   };
 
   const wireEvents = () => {
+    const openReviewQueueBtn = container.querySelector('[data-action="open-review-queue"]');
+    if (openReviewQueueBtn) {
+      openReviewQueueBtn.addEventListener("click", () => {
+        actions.openReviewQueue();
+      });
+    }
+
     const bundleInput = container.querySelector("#import-bundle-input");
     if (bundleInput) {
       bundleInput.addEventListener("change", async (event) => {

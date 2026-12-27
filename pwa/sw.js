@@ -8,13 +8,15 @@
  *   - Fail-closed block (403) for any external/cross-origin network requests.
  */
 
-const CACHE_NAME = "wardrobe-analyzer-shell-v1";
+const CACHE_NAME = "wardrobe-analyzer-v2";
 
 const PRECACHE_ASSETS = [
   "./",
   "./index.html",
   "./manifest.webmanifest",
   "./css/app.css",
+  "./icons/icon-192.png",
+  "./icons/icon-512.png",
   "./icons/icon-192.svg",
   "./icons/icon-512.svg",
   "./js/app.js",
@@ -24,11 +26,13 @@ const PRECACHE_ASSETS = [
   "./js/db.js",
   "./js/image_capture.js",
   "./js/backup.js",
+  "./js/review_queue.js",
   "./js/ui/matrix_view.js",
   "./js/ui/shopping_view.js",
   "./js/ui/inventory_view.js",
   "./js/ui/capture_view.js",
   "./js/ui/data_view.js",
+  "./js/ui/review_view.js",
 ];
 
 self.addEventListener("install", (event) => {

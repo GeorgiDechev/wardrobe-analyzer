@@ -191,7 +191,18 @@ export function renderInventoryView(
         </section>
       `;
 
+  const reviewBannerHtml =
+    reviewTotalCount > 0
+      ? `
+        <button type="button" class="review-banner-btn" data-action="open-review-queue">
+          <span class="review-banner-title">За ревю (${reviewTotalCount})</span>
+          <span class="review-banner-cta">Бърз преглед →</span>
+        </button>
+      `
+      : "";
+
   container.innerHTML = `
+    ${reviewBannerHtml}
     <section class="card filter-panel">
       <div class="section-header" style="margin-bottom: 0;">
         <h2 class="section-title">Гардероб (${filtered.length} / ${garments.length})</h2>
@@ -237,6 +248,13 @@ export function renderInventoryView(
 
     ${cardsHtml}
   `;
+
+  const openReviewQueueBtn = container.querySelector('[data-action="open-review-queue"]');
+  if (openReviewQueueBtn) {
+    openReviewQueueBtn.addEventListener("click", () => {
+      actions.openReviewQueue();
+    });
+  }
 
   // Wire filter chips
   container.querySelectorAll("[data-filter-group]").forEach((btn) => {

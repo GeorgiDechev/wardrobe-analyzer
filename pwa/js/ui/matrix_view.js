@@ -158,7 +158,7 @@ export function renderMatrixView(container, { analysis, targetProfile, actions }
   const reviewBtn = container.querySelector('[data-action="open-review"]');
   if (reviewBtn) {
     reviewBtn.addEventListener("click", () => {
-      actions.openInventoryReviewOnly();
+      actions.openReviewQueue();
     });
   }
 
