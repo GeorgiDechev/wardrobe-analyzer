@@ -1,0 +1,517 @@
+/**
+ * Inventory Tab ("Гардероб"):
+ *   - 1-tap filter chips (Category, Season, Color, Status, Review-Only toggle) + search
+ *   - WebP thumbnails loaded from IndexedDB with strict URL.revokeObjectURL cleanup
+ *   - 1-tap status switching directly on cards
+ *   - Detail/Edit modal preserving all v2 fields + "Потвърди (OK)" action
+ */
+
+import {
+  CATEGORY_LABELS,
+  REVIEW_STATE_LABELS,
+  SEASON_LABELS,
+  STATUS_LABELS,
+  STYLE_LABELS,
+  VALID_CATEGORIES,
+  VALID_SEASONS,
+  VALID_STATUSES,
+  VALID_STYLES,
+  utcNowIso,
+  validateGarment,
+} from "../schema.js";
+
+function escapeHtml(value) {
+  return String(value)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+const PLACEHOLDER_SVG = `
+  <svg viewBox="0 0 48 48" width="38" height="38" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M24 12a4 4 0 0 0-4 4c0 1.8 1.2 3 3 3.6l1 .4v3"/>
+    <path d="M24 23 9 32.5a2 2 0 0 0 1 3.7h28a2 2 0 0 0 1-3.7L24 23Z"/>
+  </svg>
+`;
+
+const SHORT_STATUS_LABELS = Object.freeze({
+  active: "Активна",
+  declutter: "Разчиств.",
+  repair: "Ремонт",
+  archive: "Архив",
+});
+
+export function renderInventoryView(
+  container,
+  { garments, filters, dbApi, modalRoot, actions },
+) {
+  const activeObjectUrls = new Set();
+  let disposed = false;
+
+  const trackUrl = (blob) => {
+    const url = URL.createObjectURL(blob);
+    activeObjectUrls.add(url);
+    return url;
+  };
+
+  const cleanup = () => {
+    disposed = true;
+    for (const url of activeObjectUrls) {
+      URL.revokeObjectURL(url);
+    }
+    activeObjectUrls.clear();
+  };
+
+  const availableColors = Array.from(new Set(garments.map((g) => g.color_primary))).sort();
+  const reviewTotalCount = garments.filter((g) => g.review_state === "needs_review").length;
+
+  const searchNeedle = (filters.search || "").trim().toLowerCase();
+  const filtered = garments.filter((g) => {
+    if (filters.category !== "all" && g.category !== filters.category) return false;
+    if (filters.season !== "all" && g.season !== filters.season) return false;
+    if (filters.status !== "all" && g.status !== filters.status) return false;
+    if (filters.color !== "all" && g.color_primary !== filters.color) return false;
+    if (filters.reviewOnly && g.review_state !== "needs_review") return false;
+    if (searchNeedle) {
+      const haystack = [
+        g.color_primary,
+        g.notes || "",
+        CATEGORY_LABELS[g.category] || g.category,
+        SEASON_LABELS[g.season] || g.season,
+        STYLE_LABELS[g.style] || g.style,
+        g.id,
+      ]
+        .join(" ")
+        .toLowerCase();
+      if (!haystack.includes(searchNeedle)) return false;
+    }
+    return true;
+  });
+
+  const makeChip = (group, value, label, isActive) =>
+    `<button type="button" class="chip ${isActive ? "active" : ""}" data-filter-group="${escapeHtml(group)}" data-filter-value="${escapeHtml(value)}">${escapeHtml(label)}</button>`;
+
+  const categoryChips = [
+    makeChip("category", "all", "Всички", filters.category === "all"),
+    ...VALID_CATEGORIES.map((c) =>
+      makeChip("category", c, CATEGORY_LABELS[c], filters.category === c),
+    ),
+  ].join("");
+
+  const seasonChips = [
+    makeChip("season", "all", "Всички", filters.season === "all"),
+    ...VALID_SEASONS.map((s) => makeChip("season", s, SEASON_LABELS[s], filters.season === s)),
+  ].join("");
+
+  const statusChips = [
+    makeChip("status", "all", "Всички", filters.status === "all"),
+    ...VALID_STATUSES.map((st) => makeChip("status", st, STATUS_LABELS[st], filters.status === st)),
+  ].join("");
+
+  const colorChips =
+    availableColors.length > 0
+      ? `
+        <div>
+          <div class="chip-group-label">Цвят</div>
+          <div class="chip-scroll">
+            ${makeChip("color", "all", "Всички", filters.color === "all")}
+            ${availableColors
+              .map((col) => makeChip("color", col, col, filters.color === col))
+              .join("")}
+          </div>
+        </div>
+      `
+      : "";
+
+  const cardsHtml =
+    filtered.length === 0
+      ? `
+        <section class="card empty-state">
+          <h2 class="section-title">Няма намерени дрехи</h2>
+          <p class="section-hint">
+            ${
+              garments.length === 0
+                ? "Импортирай PC пакет от таб „Данни“ или заснеми нова дреха от „+ Нова“."
+                : "Промени филтрите или изчисти търсенето."
+            }
+          </p>
+        </section>
+      `
+      : `
+        <section class="inventory-grid" aria-label="Списък с дрехи">
+          ${filtered
+            .map((g) => {
+              const catLabel = CATEGORY_LABELS[g.category] || g.category;
+              const seasonLabel = SEASON_LABELS[g.season] || g.season;
+              const styleLabel = STYLE_LABELS[g.style] || g.style;
+              const reviewBadge =
+                g.review_state === "needs_review"
+                  ? `<span class="pill pill-review">${escapeHtml(REVIEW_STATE_LABELS.needs_review)}</span>`
+                  : "";
+              const statusButtons = VALID_STATUSES.map((st) => {
+                const isSelected = g.status === st;
+                return `
+                  <button
+                    type="button"
+                    class="status-btn ${isSelected ? `active-status-${st}` : ""}"
+                    data-quick-status="${escapeHtml(st)}"
+                    data-garment-id="${escapeHtml(g.id)}"
+                    aria-pressed="${isSelected ? "true" : "false"}"
+                  >
+                    ${escapeHtml(SHORT_STATUS_LABELS[st])}
+                  </button>
+                `;
+              }).join("");
+
+              return `
+                <article class="garment-card" data-card-id="${escapeHtml(g.id)}">
+                  <button type="button" class="garment-card-main" data-open-detail="${escapeHtml(g.id)}">
+                    <div class="garment-thumb" data-thumb-path="${escapeHtml(g.image_rel_path || "")}">
+                      ${PLACEHOLDER_SVG}
+                    </div>
+                    <div class="garment-info">
+                      <div class="garment-title-row">
+                        <span class="garment-title">${escapeHtml(catLabel)}</span>
+                        ${reviewBadge}
+                      </div>
+                      <div class="garment-meta">${escapeHtml(seasonLabel)} • ${escapeHtml(styleLabel)}</div>
+                      <div class="garment-meta">Цвят: <strong>${escapeHtml(g.color_primary)}</strong></div>
+                      ${g.notes ? `<div class="garment-note">${escapeHtml(g.notes)}</div>` : ""}
+                    </div>
+                  </button>
+                  <div class="status-bar" role="group" aria-label="Бърза смяна на статус">
+                    ${statusButtons}
+                  </div>
+                </article>
+              `;
+            })
+            .join("")}
+        </section>
+      `;
+
+  container.innerHTML = `
+    <section class="card filter-panel">
+      <div class="section-header" style="margin-bottom: 0;">
+        <h2 class="section-title">Гардероб (${filtered.length} / ${garments.length})</h2>
+        <button
+          type="button"
+          class="chip review-toggle ${filters.reviewOnly ? "active" : ""}"
+          data-action="toggle-review-only"
+          aria-pressed="${filters.reviewOnly ? "true" : "false"}"
+        >
+          Само за ревю (${reviewTotalCount})
+        </button>
+      </div>
+
+      <div class="search-row">
+        <input
+          type="search"
+          id="inventory-search-input"
+          class="text-input"
+          placeholder="Търси по цвят, бележка, категория…"
+          value="${escapeHtml(filters.search || "")}"
+          aria-label="Търсене в гардероба"
+        >
+        <button type="button" class="btn" data-action="reset-filters">Изчисти</button>
+      </div>
+
+      <div>
+        <div class="chip-group-label">Статус</div>
+        <div class="chip-scroll">${statusChips}</div>
+      </div>
+
+      <div>
+        <div class="chip-group-label">Категория</div>
+        <div class="chip-scroll">${categoryChips}</div>
+      </div>
+
+      <div>
+        <div class="chip-group-label">Сезон</div>
+        <div class="chip-scroll">${seasonChips}</div>
+      </div>
+
+      ${colorChips}
+    </section>
+
+    ${cardsHtml}
+  `;
+
+  // Wire filter chips
+  container.querySelectorAll("[data-filter-group]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const group = btn.getAttribute("data-filter-group");
+      const value = btn.getAttribute("data-filter-value");
+      actions.updateInventoryFilter({ [group]: value });
+    });
+  });
+
+  const reviewToggleBtn = container.querySelector('[data-action="toggle-review-only"]');
+  if (reviewToggleBtn) {
+    reviewToggleBtn.addEventListener("click", () => {
+      actions.updateInventoryFilter({ reviewOnly: !filters.reviewOnly });
+    });
+  }
+
+  const resetBtn = container.querySelector('[data-action="reset-filters"]');
+  if (resetBtn) {
+    resetBtn.addEventListener("click", () => {
+      actions.resetInventoryFilters();
+    });
+  }
+
+  const searchInput = container.querySelector("#inventory-search-input");
+  if (searchInput) {
+    searchInput.addEventListener("input", (event) => {
+      actions.updateInventoryFilter({ search: event.target.value }, { preserveFocusId: "inventory-search-input" });
+    });
+  }
+
+  // Wire 1-tap status switches
+  container.querySelectorAll("[data-quick-status]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const garmentId = btn.getAttribute("data-garment-id");
+      const nextStatus = btn.getAttribute("data-quick-status");
+      const target = garments.find((item) => item.id === garmentId);
+      if (!target || target.status === nextStatus) {
+        return;
+      }
+      try {
+        const updated = validateGarment({
+          ...target,
+          status: nextStatus,
+          updated_at: utcNowIso(),
+        });
+        await dbApi.putGarment(updated);
+        await actions.reloadData({
+          toast: `Статусът е сменен на „${STATUS_LABELS[nextStatus]}“.`,
+          toastType: "success",
+        });
+      } catch (err) {
+        actions.showToast(`Грешка при смяна на статус: ${err.message}`, "error");
+      }
+    });
+  });
+
+  // Wire card detail modal
+  container.querySelectorAll("[data-open-detail]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const garmentId = btn.getAttribute("data-open-detail");
+      const target = garments.find((item) => item.id === garmentId);
+      if (target) {
+        openDetailModal(target, { dbApi, modalRoot, actions });
+      }
+    });
+  });
+
+  // Hydrate WebP thumbnails asynchronously from IndexedDB (with leak-free cleanup)
+  const thumbNodes = Array.from(container.querySelectorAll("[data-thumb-path]"));
+  for (const thumbEl of thumbNodes) {
+    const relPath = thumbEl.getAttribute("data-thumb-path");
+    if (!relPath) {
+      continue;
+    }
+    dbApi
+      .getMediaBlob(relPath)
+      .then((blob) => {
+        if (disposed || !blob) {
+          return;
+        }
+        const imgUrl = trackUrl(blob);
+        const img = document.createElement("img");
+        img.src = imgUrl;
+        img.alt = "Снимка на дреха";
+        img.loading = "lazy";
+        thumbEl.innerHTML = "";
+        thumbEl.appendChild(img);
+      })
+      .catch((err) => {
+        console.error(`Failed to load WebP thumbnail for ${relPath}:`, err);
+      });
+  }
+
+  return cleanup;
+}
+
+function openDetailModal(garment, { dbApi, modalRoot, actions }) {
+  let modalObjectUrl = null;
+  let modalClosed = false;
+
+  const closeModal = () => {
+    modalClosed = true;
+    if (modalObjectUrl) {
+      URL.revokeObjectURL(modalObjectUrl);
+      modalObjectUrl = null;
+    }
+    modalRoot.classList.add("hidden");
+    modalRoot.innerHTML = "";
+  };
+
+  const optionHtml = (values, labels, selected) =>
+    values
+      .map(
+        (v) =>
+          `<option value="${escapeHtml(v)}" ${v === selected ? "selected" : ""}>${escapeHtml(labels[v] || v)}</option>`,
+      )
+      .join("");
+
+  const reviewNoticeHtml =
+    garment.review_state === "needs_review"
+      ? `
+        <div class="status-banner err">
+          <strong>Изисква ревю:</strong> ${escapeHtml(garment.review_reason || "Ниска увереност / за ръчна проверка")}
+        </div>
+      `
+      : "";
+
+  modalRoot.innerHTML = `
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <h2 id="modal-title" class="section-title">Детайли на дрехата</h2>
+        <button type="button" class="btn" data-modal-close>Затвори</button>
+      </div>
+
+      <div id="modal-photo-box" style="display:flex; justify-content:center; min-height: 120px; align-items:center; background: var(--bg-surface-2); border-radius: var(--radius-md); padding: 8px;">
+        ${PLACEHOLDER_SVG}
+      </div>
+
+      ${reviewNoticeHtml}
+
+      <form id="garment-edit-form" class="action-stack">
+        <div class="form-grid-2">
+          <label class="form-field">
+            <span class="form-label">Категория</span>
+            <select name="category" class="select-input">
+              ${optionHtml(VALID_CATEGORIES, CATEGORY_LABELS, garment.category)}
+            </select>
+          </label>
+          <label class="form-field">
+            <span class="form-label">Сезон</span>
+            <select name="season" class="select-input">
+              ${optionHtml(VALID_SEASONS, SEASON_LABELS, garment.season)}
+            </select>
+          </label>
+        </div>
+
+        <div class="form-grid-2">
+          <label class="form-field">
+            <span class="form-label">Стил</span>
+            <select name="style" class="select-input">
+              ${optionHtml(VALID_STYLES, STYLE_LABELS, garment.style)}
+            </select>
+          </label>
+          <label class="form-field">
+            <span class="form-label">Статус</span>
+            <select name="status" class="select-input">
+              ${optionHtml(VALID_STATUSES, STATUS_LABELS, garment.status)}
+            </select>
+          </label>
+        </div>
+
+        <label class="form-field">
+          <span class="form-label">Основен цвят</span>
+          <input type="text" name="color_primary" class="text-input" required maxlength="64" value="${escapeHtml(garment.color_primary)}">
+        </label>
+
+        <label class="form-field">
+          <span class="form-label">Бележка</span>
+          <textarea name="notes" class="textarea-input" maxlength="500">${escapeHtml(garment.notes || "")}</textarea>
+        </label>
+
+        <div class="meta-grid">
+          <div class="meta-cell">
+            <div class="meta-key">ID</div>
+            <div class="meta-val mono">${escapeHtml(garment.id)}</div>
+          </div>
+          <div class="meta-cell">
+            <div class="meta-key">v2 Цена / Носения</div>
+            <div class="meta-val">${
+              garment.purchase_price_eur !== null ? `€${Number(garment.purchase_price_eur).toFixed(2)}` : "—"
+            } • ${garment.wear_count} нос.</div>
+          </div>
+        </div>
+
+        <div class="action-stack">
+          ${
+            garment.review_state === "needs_review"
+              ? `<button type="button" class="btn btn-primary btn-full" data-confirm-ok>Потвърди (OK) и запази</button>`
+              : ""
+          }
+          <button type="submit" class="btn btn-blue btn-full">Запази промените</button>
+        </div>
+      </form>
+    </div>
+  `;
+
+  modalRoot.classList.remove("hidden");
+
+  if (garment.image_rel_path) {
+    dbApi
+      .getMediaBlob(garment.image_rel_path)
+      .then((blob) => {
+        if (modalClosed || !blob) {
+          return;
+        }
+        modalObjectUrl = URL.createObjectURL(blob);
+        const photoBox = modalRoot.querySelector("#modal-photo-box");
+        if (photoBox) {
+          const img = document.createElement("img");
+          img.src = modalObjectUrl;
+          img.alt = "Снимка на дрехата";
+          img.className = "capture-preview-img";
+          photoBox.innerHTML = "";
+          photoBox.appendChild(img);
+        }
+      })
+      .catch((err) => {
+        console.error(`Failed to load modal photo for ${garment.image_rel_path}:`, err);
+      });
+  }
+
+  const form = modalRoot.querySelector("#garment-edit-form");
+  const saveChanges = async ({ markOk }) => {
+    try {
+      const fd = new FormData(form);
+      const updated = validateGarment({
+        ...garment,
+        category: String(fd.get("category")),
+        season: String(fd.get("season")),
+        style: String(fd.get("style")),
+        status: String(fd.get("status")),
+        color_primary: String(fd.get("color_primary") || ""),
+        notes: String(fd.get("notes") || ""),
+        review_state: markOk ? "ok" : garment.review_state,
+        review_reason: markOk ? null : garment.review_reason,
+        updated_at: utcNowIso(),
+      });
+      await dbApi.putGarment(updated);
+      closeModal();
+      await actions.reloadData({
+        toast: markOk ? "Дрехата е потвърдена (OK) и запазена." : "Промените са запазени.",
+        toastType: "success",
+      });
+    } catch (err) {
+      actions.showToast(`Невалидни данни: ${err.message}`, "error");
+    }
+  };
+
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    saveChanges({ markOk: false });
+  });
+
+  const confirmOkBtn = modalRoot.querySelector("[data-confirm-ok]");
+  if (confirmOkBtn) {
+    confirmOkBtn.addEventListener("click", () => {
+      saveChanges({ markOk: true });
+    });
+  }
+
+  modalRoot.querySelector("[data-modal-close]").addEventListener("click", closeModal);
+  modalRoot.addEventListener("click", (event) => {
+    if (event.target === modalRoot) {
+      closeModal();
+    }
+  });
+}
