@@ -1,0 +1,103 @@
+{
+  "currency": "EUR",
+  "profile_name": "Men's Starter Capsule Wardrobe (EUR)",
+  "schema_version": "1.0",
+  "targets": [
+    {
+      "category": "tshirt",
+      "est_unit_price_eur": 20.0,
+      "ideal_qty": 10,
+      "max_qty": 14,
+      "min_qty": 7,
+      "season": "all_season"
+    },
+    {
+      "category": "shirt_polo",
+      "est_unit_price_eur": 45.0,
+      "ideal_qty": 5,
+      "max_qty": 8,
+      "min_qty": 3,
+      "season": "all_season"
+    },
+    {
+      "category": "sweater_hoodie",
+      "est_unit_price_eur": 55.0,
+      "ideal_qty": 4,
+      "max_qty": 6,
+      "min_qty": 3,
+      "season": "winter"
+    },
+    {
+      "category": "sweater_hoodie",
+      "est_unit_price_eur": 45.0,
+      "ideal_qty": 3,
+      "max_qty": 5,
+      "min_qty": 2,
+      "season": "transitional"
+    },
+    {
+      "category": "jeans_pants",
+      "est_unit_price_eur": 70.0,
+      "ideal_qty": 4,
+      "max_qty": 6,
+      "min_qty": 3,
+      "season": "all_season"
+    },
+    {
+      "category": "shorts",
+      "est_unit_price_eur": 35.0,
+      "ideal_qty": 3,
+      "max_qty": 5,
+      "min_qty": 2,
+      "season": "summer"
+    },
+    {
+      "category": "outerwear",
+      "est_unit_price_eur": 160.0,
+      "ideal_qty": 2,
+      "max_qty": 3,
+      "min_qty": 1,
+      "season": "winter"
+    },
+    {
+      "category": "outerwear",
+      "est_unit_price_eur": 100.0,
+      "ideal_qty": 2,
+      "max_qty": 3,
+      "min_qty": 1,
+      "season": "transitional"
+    },
+    {
+      "category": "shoes",
+      "est_unit_price_eur": 90.0,
+      "ideal_qty": 2,
+      "max_qty": 3,
+      "min_qty": 1,
+      "season": "summer"
+    },
+    {
+      "category": "shoes",
+      "est_unit_price_eur": 130.0,
+      "ideal_qty": 2,
+      "max_qty": 3,
+      "min_qty": 1,
+      "season": "winter"
+    },
+    {
+      "category": "shoes",
+      "est_unit_price_eur": 100.0,
+      "ideal_qty": 2,
+      "max_qty": 3,
+      "min_qty": 1,
+      "season": "transitional"
+    },
+    {
+      "category": "activewear",
+      "est_unit_price_eur": 30.0,
+      "ideal_qty": 4,
+      "max_qty": 6,
+      "min_qty": 2,
+      "season": "all_season"
+    }
+  ]
+}
