@@ -86,9 +86,16 @@ test("Service Worker PRECACHE_ASSETS references only existing local files in pwa
     );
   }
 
+  assert.match(
+    swText,
+    /const\s+CACHE_NAME\s*=\s*"wardrobe-analyzer-v3";/,
+    'pwa/sw.js must bump CACHE_NAME to "wardrobe-analyzer-v3"',
+  );
+
   for (const requiredAsset of [
     "./icons/icon-192.png",
     "./icons/icon-512.png",
+    "./js/economics.js",
     "./js/review_queue.js",
     "./js/ui/review_view.js",
   ]) {

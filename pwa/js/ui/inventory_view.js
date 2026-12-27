@@ -6,6 +6,7 @@
  *   - Detail/Edit modal preserving all v2 fields + "Потвърди (OK)" action
  */
 
+import { calculateCostPerWear, decrementWear, logWear } from "../economics.js";
 import {
   CATEGORY_LABELS,
   REVIEW_STATE_LABELS,
@@ -42,6 +43,33 @@ const SHORT_STATUS_LABELS = Object.freeze({
   repair: "Ремонт",
   archive: "Архив",
 });
+
+const DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+
+function formatWearCountLabel(wearCount) {
+  return wearCount === 1 ? "1 носене" : `${wearCount} носения`;
+}
+
+function formatWearCpwBadge(garment) {
+  const wearCount =
+    Number.isInteger(garment.wear_count) && garment.wear_count >= 0 ? garment.wear_count : 0;
+  const wearText = formatWearCountLabel(wearCount);
+  const cpw = calculateCostPerWear(garment);
+  if (!cpw.has_price) {
+    return wearText;
+  }
+  if (cpw.is_unworn) {
+    return `${wearText} · ${cpw.cpw_eur.toFixed(2)} €`;
+  }
+  return `${wearText} · ${cpw.cpw_eur.toFixed(2)} €/нос.`;
+}
+
+function formatLastWornSummary(lastWornAt) {
+  if (!lastWornAt) {
+    return "Никога";
+  }
+  return String(lastWornAt).slice(0, 10);
+}
 
 export function renderInventoryView(
   container,
@@ -165,6 +193,25 @@ export function renderInventoryView(
                 `;
               }).join("");
 
+              const wearBadgeHtml =
+                g.status === "active"
+                  ? `<div class="garment-wear-row"><span class="pill pill-wear">${escapeHtml(formatWearCpwBadge(g))}</span></div>`
+                  : "";
+              const wearActionHtml =
+                g.status === "active"
+                  ? `
+                    <div class="garment-wear-action">
+                      <button
+                        type="button"
+                        class="btn btn-wear btn-full"
+                        data-log-wear="${escapeHtml(g.id)}"
+                      >
+                        Облякох днес (+1)
+                      </button>
+                    </div>
+                  `
+                  : "";
+
               return `
                 <article class="garment-card" data-card-id="${escapeHtml(g.id)}">
                   <button type="button" class="garment-card-main" data-open-detail="${escapeHtml(g.id)}">
@@ -178,9 +225,11 @@ export function renderInventoryView(
                       </div>
                       <div class="garment-meta">${escapeHtml(seasonLabel)} • ${escapeHtml(styleLabel)}</div>
                       <div class="garment-meta">Цвят: <strong>${escapeHtml(g.color_primary)}</strong></div>
+                      ${wearBadgeHtml}
                       ${g.notes ? `<div class="garment-note">${escapeHtml(g.notes)}</div>` : ""}
                     </div>
                   </button>
+                  ${wearActionHtml}
                   <div class="status-bar" role="group" aria-label="Бърза смяна на статус">
                     ${statusButtons}
                   </div>
@@ -285,6 +334,41 @@ export function renderInventoryView(
       actions.updateInventoryFilter({ search: event.target.value }, { preserveFocusId: "inventory-search-input" });
     });
   }
+
+  // Wire 1-tap wear logging ("Облякох днес (+1)") with Undo toast
+  container.querySelectorAll("[data-log-wear]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const garmentId = btn.getAttribute("data-log-wear");
+      const target = garments.find((item) => item.id === garmentId);
+      if (!target) {
+        return;
+      }
+      const previousLastWornAt = target.last_worn_at;
+      try {
+        const worn = logWear(target, utcNowIso());
+        await dbApi.putGarment(worn);
+        const catLabel = CATEGORY_LABELS[worn.category] || worn.category;
+        await actions.reloadData({
+          toast: `${catLabel}: ${formatWearCpwBadge(worn)}`,
+          toastType: "success",
+          toastAction: {
+            actionLabel: "Отмени",
+            onAction: async () => {
+              const latest = (await dbApi.getGarmentById(worn.id)) || worn;
+              const reverted = decrementWear(latest, previousLastWornAt, utcNowIso());
+              await dbApi.putGarment(reverted);
+              await actions.reloadData({
+                toast: `Отменено носене за ${catLabel}.`,
+                toastType: "info",
+              });
+            },
+          },
+        });
+      } catch (err) {
+        actions.showToast(`Грешка при запис на носене: ${err.message}`, "error");
+      }
+    });
+  });
 
   // Wire 1-tap status switches
   container.querySelectorAll("[data-quick-status]").forEach((btn) => {
@@ -437,16 +521,53 @@ function openDetailModal(garment, { dbApi, modalRoot, actions }) {
           <textarea name="notes" class="textarea-input" maxlength="500">${escapeHtml(garment.notes || "")}</textarea>
         </label>
 
+        <div class="form-grid-2">
+          <label class="form-field">
+            <span class="form-label">Цена при покупка (EUR)</span>
+            <input
+              type="number"
+              name="purchase_price_eur"
+              inputmode="decimal"
+              min="0"
+              step="0.01"
+              class="text-input"
+              placeholder="празно = без цена"
+              value="${garment.purchase_price_eur !== null && garment.purchase_price_eur !== undefined ? escapeHtml(String(garment.purchase_price_eur)) : ""}"
+            >
+          </label>
+          <label class="form-field">
+            <span class="form-label">Дата на покупка</span>
+            <input
+              type="date"
+              name="purchase_date"
+              class="text-input"
+              value="${garment.purchase_date ? escapeHtml(String(garment.purchase_date).slice(0, 10)) : ""}"
+            >
+          </label>
+        </div>
+
+        <label class="form-field">
+          <span class="form-label">Брой носения</span>
+          <input
+            type="number"
+            name="wear_count"
+            inputmode="numeric"
+            min="0"
+            step="1"
+            required
+            class="text-input"
+            value="${escapeHtml(String(garment.wear_count))}"
+          >
+        </label>
+
         <div class="meta-grid">
           <div class="meta-cell">
             <div class="meta-key">ID</div>
             <div class="meta-val mono">${escapeHtml(garment.id)}</div>
           </div>
           <div class="meta-cell">
-            <div class="meta-key">v2 Цена / Носения</div>
-            <div class="meta-val">${
-              garment.purchase_price_eur !== null ? `€${Number(garment.purchase_price_eur).toFixed(2)}` : "—"
-            } • ${garment.wear_count} нос.</div>
+            <div class="meta-key">Последно носене / CPW</div>
+            <div id="modal-cpw-summary" class="meta-val">${escapeHtml(formatLastWornSummary(garment.last_worn_at))} · ${escapeHtml(formatWearCpwBadge(garment))}</div>
           </div>
         </div>
 
@@ -488,9 +609,59 @@ function openDetailModal(garment, { dbApi, modalRoot, actions }) {
   }
 
   const form = modalRoot.querySelector("#garment-edit-form");
+  const priceInput = form.querySelector('input[name="purchase_price_eur"]');
+  const wearInput = form.querySelector('input[name="wear_count"]');
+  const cpwSummaryEl = modalRoot.querySelector("#modal-cpw-summary");
+
+  const updateModalCpwPreview = () => {
+    if (!cpwSummaryEl) return;
+    const rawPrice = priceInput ? priceInput.value.trim() : "";
+    const parsedPrice = rawPrice === "" ? null : Number(rawPrice);
+    const rawWear = wearInput ? wearInput.value.trim() : "";
+    const parsedWear = rawWear === "" ? 0 : Number(rawWear);
+    const previewGarment = {
+      ...garment,
+      purchase_price_eur:
+        parsedPrice !== null && Number.isFinite(parsedPrice) && parsedPrice >= 0
+          ? parsedPrice
+          : null,
+      wear_count: Number.isInteger(parsedWear) && parsedWear >= 0 ? parsedWear : 0,
+    };
+    const previewLastWorn = previewGarment.wear_count === 0 ? null : garment.last_worn_at;
+    cpwSummaryEl.textContent = `${formatLastWornSummary(previewLastWorn)} · ${formatWearCpwBadge(previewGarment)}`;
+  };
+
+  if (priceInput) priceInput.addEventListener("input", updateModalCpwPreview);
+  if (wearInput) wearInput.addEventListener("input", updateModalCpwPreview);
+
   const saveChanges = async ({ markOk }) => {
     try {
       const fd = new FormData(form);
+      const rawPriceStr = String(fd.get("purchase_price_eur") || "").trim();
+      let parsedPriceEur = null;
+      if (rawPriceStr !== "") {
+        const numericPrice = Number(rawPriceStr);
+        if (!Number.isFinite(numericPrice) || numericPrice < 0) {
+          throw new Error("Цената в EUR трябва да е валидно неотрицателно число.");
+        }
+        parsedPriceEur = numericPrice;
+      }
+
+      const rawPurchaseDate = String(fd.get("purchase_date") || "").trim();
+      let parsedPurchaseDate = null;
+      if (rawPurchaseDate !== "") {
+        if (!DATE_ONLY_REGEX.test(rawPurchaseDate) || !Number.isFinite(Date.parse(`${rawPurchaseDate}T00:00:00Z`))) {
+          throw new Error("Датата на покупка трябва да е във формат YYYY-MM-DD.");
+        }
+        parsedPurchaseDate = rawPurchaseDate;
+      }
+
+      const rawWearStr = String(fd.get("wear_count") || "").trim();
+      const parsedWearCount = Number(rawWearStr);
+      if (rawWearStr === "" || !Number.isInteger(parsedWearCount) || parsedWearCount < 0) {
+        throw new Error("Броят носения трябва да е цяло неотрицателно число.");
+      }
+
       const updated = validateGarment({
         ...garment,
         category: String(fd.get("category")),
@@ -499,6 +670,10 @@ function openDetailModal(garment, { dbApi, modalRoot, actions }) {
         status: String(fd.get("status")),
         color_primary: String(fd.get("color_primary") || ""),
         notes: String(fd.get("notes") || ""),
+        purchase_price_eur: parsedPriceEur,
+        purchase_date: parsedPurchaseDate,
+        wear_count: parsedWearCount,
+        last_worn_at: parsedWearCount === 0 ? null : garment.last_worn_at,
         review_state: markOk ? "ok" : garment.review_state,
         review_reason: markOk ? null : garment.review_reason,
         updated_at: utcNowIso(),

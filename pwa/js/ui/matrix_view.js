@@ -1,9 +1,13 @@
 /**
- * Matrix Tab ("Матрица"): KPI strip + Gap / Optimal / Surplus rows + Out-of-Profile section.
+ * Matrix Tab ("Матрица"):
+ *   - Segmented switch: [Gap & Surplus] | [Икономика EUR] (default: Gap & Surplus)
+ *   - Gap & Surplus view: KPI strip + Gap / Optimal / Surplus rows + Out-of-Profile section
+ *   - Икономика EUR view: 4 KPI cards + Dust Detector (>180 days) + Top 5 Best vs Worst Value
  */
 
+import { decrementWear, logWear } from "../economics.js";
 import { formatEur } from "../engine.js";
-import { CATEGORY_LABELS, SEASON_LABELS } from "../schema.js";
+import { CATEGORY_LABELS, SEASON_LABELS, utcNowIso, validateGarment } from "../schema.js";
 
 function escapeHtml(value) {
   return String(value)
@@ -29,7 +33,290 @@ function progressWidthPercent(row) {
   return Math.min(100, Math.round((row.active / denom) * 100));
 }
 
-export function renderMatrixView(container, { analysis, targetProfile, actions }) {
+function formatWearLabel(wearCount) {
+  return wearCount === 1 ? "1 носене" : `${wearCount} носения`;
+}
+
+function renderSegmentedControlHtml(activeSubView) {
+  return `
+    <div class="segmented-control" role="tablist" aria-label="Изглед на Матрица">
+      <button
+        type="button"
+        role="tab"
+        class="segmented-btn ${activeSubView === "gap" ? "active" : ""}"
+        data-matrix-subview="gap"
+        aria-selected="${activeSubView === "gap" ? "true" : "false"}"
+      >
+        Gap &amp; Surplus
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="segmented-btn ${activeSubView === "economics" ? "active" : ""}"
+        data-matrix-subview="economics"
+        aria-selected="${activeSubView === "economics" ? "true" : "false"}"
+      >
+        Икономика EUR
+      </button>
+    </div>
+  `;
+}
+
+function renderValueRankList(items, { emptyText, badgeClass }) {
+  if (!items || items.length === 0) {
+    return `<p class="section-hint">${escapeHtml(emptyText)}</p>`;
+  }
+
+  return `
+    <div class="value-rank-list">
+      ${items
+        .map((entry, idx) => {
+          const g = entry.garment;
+          const catLabel = CATEGORY_LABELS[g.category] || g.category;
+          const seasonLabel = SEASON_LABELS[g.season] || g.season;
+          const cpwLabel = entry.is_unworn
+            ? `${entry.cpw_eur.toFixed(2)} € (неносена)`
+            : `${entry.cpw_eur.toFixed(2)} €/нос.`;
+
+          return `
+            <div class="value-rank-row">
+              <div class="value-rank-left">
+                <span class="value-rank-idx">${idx + 1}</span>
+                <div>
+                  <div class="value-rank-title">${escapeHtml(catLabel)} • ${escapeHtml(g.color_primary)}</div>
+                  <div class="value-rank-sub">
+                    ${escapeHtml(seasonLabel)} · ${escapeHtml(formatEur(entry.purchase_price_eur))} · ${escapeHtml(formatWearLabel(entry.wear_count))}
+                  </div>
+                </div>
+              </div>
+              <span class="pill ${escapeHtml(badgeClass)}">${escapeHtml(cpwLabel)}</span>
+            </div>
+          `;
+        })
+        .join("")}
+    </div>
+  `;
+}
+
+function renderEconomicsSubView(container, { economics, dbApi, actions }) {
+  const safeEcon = economics || {
+    active_count: 0,
+    priced_active_count: 0,
+    unpriced_active_count: 0,
+    total_active_capital_eur: 0,
+    total_wears_active: 0,
+    avg_cpw_eur: null,
+    dust_items: [],
+    frozen_capital_eur: 0,
+    best_value_items: [],
+    worst_value_items: [],
+  };
+
+  const coveragePct =
+    safeEcon.active_count > 0
+      ? Math.round((safeEcon.priced_active_count / safeEcon.active_count) * 100)
+      : 0;
+  const avgCpwText =
+    safeEcon.avg_cpw_eur !== null ? `${safeEcon.avg_cpw_eur.toFixed(2)} €/нос.` : "—";
+
+  const dustCardsHtml =
+    safeEcon.dust_items.length === 0
+      ? `
+        <div class="empty-state" style="padding: 18px 8px;">
+          <p class="section-hint" style="margin:0;">
+            Няма забравени активни дрехи над 180 дни — отлична ротация!
+          </p>
+        </div>
+      `
+      : `
+        <div class="dust-list">
+          ${safeEcon.dust_items
+            .map((entry) => {
+              const g = entry.garment;
+              const catLabel = CATEGORY_LABELS[g.category] || g.category;
+              const seasonLabel = SEASON_LABELS[g.season] || g.season;
+              const hasPrice =
+                g.purchase_price_eur !== null && g.purchase_price_eur !== undefined;
+              const frozenLabel = hasPrice ? formatEur(entry.frozen_value_eur) : "Без цена";
+
+              return `
+                <article class="dust-card">
+                  <div class="dust-card-head">
+                    <div>
+                      <div class="matrix-cat">${escapeHtml(catLabel)} • ${escapeHtml(g.color_primary)}</div>
+                      <div class="matrix-season">${escapeHtml(seasonLabel)} · ${escapeHtml(formatWearLabel(g.wear_count))}</div>
+                    </div>
+                    <div class="dust-badges">
+                      <span class="pill pill-surplus">${entry.days_unused} дни</span>
+                      <span class="pill pill-gap">${escapeHtml(frozenLabel)}</span>
+                    </div>
+                  </div>
+                  ${g.notes ? `<div class="garment-note">${escapeHtml(g.notes)}</div>` : ""}
+                  <div class="dust-actions">
+                    <button
+                      type="button"
+                      class="btn btn-danger"
+                      data-dust-declutter="${escapeHtml(g.id)}"
+                    >
+                      За разчистване
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-wear"
+                      data-dust-wear="${escapeHtml(g.id)}"
+                    >
+                      Облякох днес
+                    </button>
+                  </div>
+                </article>
+              `;
+            })
+            .join("")}
+        </div>
+      `;
+
+  container.innerHTML = `
+    ${renderSegmentedControlHtml("economics")}
+
+    <section class="kpi-grid economics-kpi-grid" aria-label="Икономически показатели в EUR">
+      <div class="kpi-tile">
+        <span class="kpi-label">Активен капитал (€)</span>
+        <span class="kpi-value text-blue">${escapeHtml(formatEur(safeEcon.total_active_capital_eur))}</span>
+        <span class="kpi-sub">${safeEcon.active_count} активни дрехи</span>
+      </div>
+      <div class="kpi-tile">
+        <span class="kpi-label">Замразен капитал &gt;180 дни (€)</span>
+        <span class="kpi-value text-surplus">${escapeHtml(formatEur(safeEcon.frozen_capital_eur))}</span>
+        <span class="kpi-sub">${safeEcon.dust_items.length} забравени дрехи</span>
+      </div>
+      <div class="kpi-tile">
+        <span class="kpi-label">Среден CPW (€/носене)</span>
+        <span class="kpi-value text-optimal">${escapeHtml(avgCpwText)}</span>
+        <span class="kpi-sub">${safeEcon.total_wears_active} общо носения</span>
+      </div>
+      <div class="kpi-tile">
+        <span class="kpi-label">Покритие с цени</span>
+        <span class="kpi-value">${safeEcon.priced_active_count} / ${safeEcon.active_count}</span>
+        <span class="kpi-sub">${coveragePct}% дрехи с цена</span>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="section-header">
+        <div>
+          <h2 class="section-title text-surplus">Dust Detector — Забравени дрехи (над 180 дни)</h2>
+          <p class="section-hint">Активни дрехи без носене ≥ 180 дни, подредени по престой и замразена стойност</p>
+        </div>
+        <span class="pill pill-surplus">${safeEcon.dust_items.length} бр.</span>
+      </div>
+      ${dustCardsHtml}
+    </section>
+
+    <section class="card action-stack">
+      <div class="section-header" style="margin-bottom: 0;">
+        <div>
+          <h2 class="section-title">Най-изгодни vs. Най-неизгодни покупки</h2>
+          <p class="section-hint">Топ 5 по Cost-Per-Wear (CPW) в EUR сред активните дрехи с цена</p>
+        </div>
+      </div>
+
+      <div class="value-split-grid">
+        <div class="value-panel">
+          <h3 class="value-panel-title text-optimal">Топ 5 Най-изгодни (Best Value)</h3>
+          ${renderValueRankList(safeEcon.best_value_items, {
+            emptyText: "Добави цена в EUR и поне 1 носене, за да видиш най-изгодните покупки.",
+            badgeClass: "pill-optimal",
+          })}
+        </div>
+
+        <div class="value-panel">
+          <h3 class="value-panel-title text-gap">Топ 5 Най-неизгодни (Worst Value)</h3>
+          ${renderValueRankList(safeEcon.worst_value_items, {
+            emptyText: "Няма активни дрехи с въведена цена в EUR.",
+            badgeClass: "pill-gap",
+          })}
+        </div>
+      </div>
+    </section>
+  `;
+
+  // Wire Dust Detector 1-tap "За разчистване"
+  container.querySelectorAll("[data-dust-declutter]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const garmentId = btn.getAttribute("data-dust-declutter");
+      const entry = safeEcon.dust_items.find((item) => item.garment.id === garmentId);
+      if (!entry) return;
+      try {
+        const updated = validateGarment({
+          ...entry.garment,
+          status: "declutter",
+          updated_at: utcNowIso(),
+        });
+        await dbApi.putGarment(updated);
+        const catLabel = CATEGORY_LABELS[updated.category] || updated.category;
+        await actions.reloadData({
+          toast: `${catLabel} е преместена в „За разчистване“. Капиталът е преизчислен.`,
+          toastType: "success",
+        });
+      } catch (err) {
+        actions.showToast(`Грешка при промяна на статус: ${err.message}`, "error");
+      }
+    });
+  });
+
+  // Wire Dust Detector 1-tap "Облякох днес" (with Undo)
+  container.querySelectorAll("[data-dust-wear]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const garmentId = btn.getAttribute("data-dust-wear");
+      const entry = safeEcon.dust_items.find((item) => item.garment.id === garmentId);
+      if (!entry) return;
+      const previousLastWornAt = entry.garment.last_worn_at;
+      try {
+        const worn = logWear(entry.garment, utcNowIso());
+        await dbApi.putGarment(worn);
+        const catLabel = CATEGORY_LABELS[worn.category] || worn.category;
+        await actions.reloadData({
+          toast: `${catLabel}: записано носене (+1). Извадена от Dust Detector.`,
+          toastType: "success",
+          toastAction: {
+            actionLabel: "Отмени",
+            onAction: async () => {
+              const latest = (await dbApi.getGarmentById(worn.id)) || worn;
+              const reverted = decrementWear(latest, previousLastWornAt, utcNowIso());
+              await dbApi.putGarment(reverted);
+              await actions.reloadData({
+                toast: `Отменено носене за ${catLabel}.`,
+                toastType: "info",
+              });
+            },
+          },
+        });
+      } catch (err) {
+        actions.showToast(`Грешка при запис на носене: ${err.message}`, "error");
+      }
+    });
+  });
+}
+
+export function renderMatrixView(
+  container,
+  { analysis, economics, targetProfile, subView = "gap", dbApi, actions },
+) {
+  const activeSubView = subView === "economics" ? "economics" : "gap";
+
+  if (activeSubView === "economics") {
+    renderEconomicsSubView(container, { economics, dbApi, actions });
+    container.querySelectorAll("[data-matrix-subview]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextSubView = btn.getAttribute("data-matrix-subview");
+        if (nextSubView && nextSubView !== activeSubView) {
+          actions.setMatrixSubView(nextSubView);
+        }
+      });
+    });
+    return () => {};
+  }
+
   const { kpi, matrixRows, outOfProfile } = analysis;
 
   const reviewTileHtml =
@@ -110,6 +397,8 @@ export function renderMatrixView(container, { analysis, targetProfile, actions }
       : "";
 
   container.innerHTML = `
+    ${renderSegmentedControlHtml("gap")}
+
     <section class="kpi-grid" aria-label="Ключови показатели">
       <div class="kpi-tile">
         <span class="kpi-label">Активни дрехи</span>
@@ -154,6 +443,15 @@ export function renderMatrixView(container, { analysis, targetProfile, actions }
 
     ${outOfProfileHtml}
   `;
+
+  container.querySelectorAll("[data-matrix-subview]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const nextSubView = btn.getAttribute("data-matrix-subview");
+      if (nextSubView && nextSubView !== activeSubView) {
+        actions.setMatrixSubView(nextSubView);
+      }
+    });
+  });
 
   const reviewBtn = container.querySelector('[data-action="open-review"]');
   if (reviewBtn) {
