@@ -1,0 +1,28 @@
+# Wardrobe Analyzer runtime data and secrets
+data/
+.env
+.env.local
+
+# Python caches and artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Test, lint, and virtual environments
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+.coverage
+htmlcov/
+
+# OS / IDE artifacts
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vscode/
+.idea/
