@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -36,6 +38,8 @@ class ExportSummary:
     item_count: int
     copied_media_count: int
     missing_media_count: int
+    pack_zip_path: Path
+    pack_zip_size_bytes: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +89,51 @@ def load_target_profile(target_profile_path: Path) -> TargetProfile:
         ) from exc
 
 
+def _atomic_write_phone_pack_zip(
+    dest_path: Path,
+    *,
+    bundle_bytes: bytes,
+    webp_entries: dict[str, bytes],
+) -> int:
+    """Atomically write wardrobe_phone_pack.zip using ZIP_STORED via sibling .tmp + os.replace."""
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest_path.with_name(f"{dest_path.name}.{os.getpid()}.tmp")
+    deterministic_dt = (2026, 1, 1, 0, 0, 0)
+    try:
+        with tmp_path.open("wb") as handle:
+            with zipfile.ZipFile(handle, mode="w", compression=zipfile.ZIP_STORED) as zf:
+                bundle_info = zipfile.ZipInfo(
+                    filename="wardrobe_bundle.json",
+                    date_time=deterministic_dt,
+                )
+                bundle_info.compress_type = zipfile.ZIP_STORED
+                zf.writestr(bundle_info, bundle_bytes)
+
+                for arcname in sorted(webp_entries):
+                    media_info = zipfile.ZipInfo(
+                        filename=arcname,
+                        date_time=deterministic_dt,
+                    )
+                    media_info.compress_type = zipfile.ZIP_STORED
+                    zf.writestr(media_info, webp_entries[arcname])
+
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, dest_path)
+        return dest_path.stat().st_size
+    except BaseException:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError as cleanup_exc:
+                logger.warning(
+                    "Failed to remove temporary ZIP after write failure: path=%s error=%s",
+                    tmp_path,
+                    cleanup_exc,
+                )
+        raise
+
+
 def export_wardrobe_bundle(
     *,
     db: WardrobeDB,
@@ -96,6 +145,7 @@ def export_wardrobe_bundle(
 
     Copies all referenced WebP files into <out_dir>/media_webp/ atomically and writes
     <out_dir>/wardrobe_bundle.json atomically via sibling .tmp + os.replace.
+    Also writes a deterministic 1-file <out_dir>/wardrobe_phone_pack.zip (ZIP_STORED).
     """
     target_profile = load_target_profile(target_profile_path)
     items = db.list_garments()
@@ -119,6 +169,7 @@ def export_wardrobe_bundle(
 
     copied_media = 0
     missing_media = 0
+    copied_webp_entries: dict[str, bytes] = {}
     for item in items:
         if not item.image_rel_path:
             missing_media += 1
@@ -130,8 +181,10 @@ def export_wardrobe_bundle(
         webp_filename = Path(item.image_rel_path).name
         src_webp = media_webp_dir / webp_filename
         if src_webp.is_file():
+            webp_bytes = src_webp.read_bytes()
             dst_webp = media_out_dir / webp_filename
-            atomic_write_bytes(dst_webp, src_webp.read_bytes())
+            atomic_write_bytes(dst_webp, webp_bytes)
+            copied_webp_entries[f"media_webp/{webp_filename}"] = webp_bytes
             copied_media += 1
         else:
             missing_media += 1
@@ -151,7 +204,15 @@ def export_wardrobe_bundle(
         )
         + "\n"
     )
-    atomic_write_bytes(bundle_path, canonical_json.encode("utf-8"))
+    bundle_bytes = canonical_json.encode("utf-8")
+    atomic_write_bytes(bundle_path, bundle_bytes)
+
+    pack_zip_path = out_dir / "wardrobe_phone_pack.zip"
+    pack_zip_size_bytes = _atomic_write_phone_pack_zip(
+        pack_zip_path,
+        bundle_bytes=bundle_bytes,
+        webp_entries=copied_webp_entries,
+    )
 
     return ExportSummary(
         bundle_path=bundle_path,
@@ -160,6 +221,8 @@ def export_wardrobe_bundle(
         item_count=len(items),
         copied_media_count=copied_media,
         missing_media_count=missing_media,
+        pack_zip_path=pack_zip_path,
+        pack_zip_size_bytes=pack_zip_size_bytes,
     )
 
 

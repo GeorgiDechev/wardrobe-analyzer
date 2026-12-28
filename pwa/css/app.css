@@ -867,6 +867,43 @@ body {
   color: #fecaca;
 }
 
+.status-banner.warn {
+  border-color: var(--state-surplus);
+  background: rgba(251, 191, 36, 0.12);
+  color: #fde68a;
+}
+
+.btn-zip-primary {
+  min-height: 52px;
+  background: linear-gradient(135deg, #0284c7 0%, #0ea5e9 100%);
+  border-color: var(--accent-blue);
+  color: #f0f9ff;
+  font-size: 0.98rem;
+  box-shadow: 0 4px 14px rgba(14, 165, 233, 0.25);
+}
+
+.advanced-import-details {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface-2);
+  padding: 4px 12px 12px;
+}
+
+.advanced-import-summary {
+  display: flex;
+  align-items: center;
+  min-height: var(--tap-min);
+  font-size: 0.88rem;
+  font-weight: 700;
+  color: var(--text-secondary);
+  cursor: pointer;
+  list-style-position: inside;
+}
+
+.advanced-import-body {
+  padding-top: 8px;
+}
+
 /* Bottom Navigation */
 .bottom-nav {
   position: fixed;

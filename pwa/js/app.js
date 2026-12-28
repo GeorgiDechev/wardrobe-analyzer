@@ -75,6 +75,7 @@ const state = {
   healthScore: null,
   filters: { ...DEFAULT_FILTERS },
   capturePrefill: null,
+  dataFeedback: null,
 };
 
 let activeViewCleanup = null;
@@ -315,6 +316,7 @@ function renderActiveView({ preserveFocusId = null } = {}) {
       mediaCount: state.mediaCount,
       meta: state.meta,
       demoModeActive: state.demoModeActive,
+      feedback: state.dataFeedback,
       dbApi,
       actions,
     });
@@ -385,9 +387,15 @@ const actions = {
     if (tabName !== "capture") {
       state.capturePrefill = null;
     }
+    if (tabName !== "data") {
+      state.dataFeedback = null;
+    }
     state.activeTab = tabName;
     renderActiveView();
     window.scrollTo({ top: 0, behavior: "instant" });
+  },
+  setDataFeedback(feedback) {
+    state.dataFeedback = feedback;
   },
   setMatrixSubView(subView) {
     state.matrixSubView = subView === "economics" ? "economics" : "gap";

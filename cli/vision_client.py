@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import logging
+import math
 import re
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
@@ -13,7 +14,13 @@ from typing import Any, Protocol, runtime_checkable
 import httpx
 from pydantic import ValidationError
 
-from cli.config import AppConfig, ConfigError, validate_provider_preflight
+from cli.config import (
+    DEFAULT_LOCAL_VISION_TIMEOUT_SECONDS,
+    DEFAULT_VISION_TIMEOUT_SECONDS,
+    AppConfig,
+    ConfigError,
+    validate_provider_preflight,
+)
 from cli.schemas import (
     VALID_CATEGORIES,
     VALID_SEASONS,
@@ -113,13 +120,17 @@ class LocalOpenAICompatProvider:
         *,
         base_url: str,
         model: str,
-        timeout_seconds: float = 30.0,
+        timeout_seconds: float = DEFAULT_LOCAL_VISION_TIMEOUT_SECONDS,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         if not base_url.strip():
             raise ConfigError("LOCAL_VISION_BASE_URL must not be empty.")
         if not model.strip():
             raise ConfigError("LOCAL_VISION_MODEL must not be empty.")
+        if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+            raise ConfigError(
+                f"LOCAL_VISION_TIMEOUT_SEC must be a positive finite number, got {timeout_seconds}"
+            )
         self.base_url = base_url.strip().rstrip("/")
         self.model = model.strip()
         self.timeout_seconds = timeout_seconds
@@ -198,9 +209,13 @@ class CloudVisionProvider:
         api_key: str | None,
         base_url: str,
         model: str,
-        timeout_seconds: float = 30.0,
+        timeout_seconds: float = DEFAULT_VISION_TIMEOUT_SECONDS,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
+        if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+            raise ConfigError(
+                f"VISION_TIMEOUT_SEC must be a positive finite number, got {timeout_seconds}"
+            )
         self._api_key = api_key.strip() if api_key and api_key.strip() else None
         self.base_url = base_url.strip().rstrip("/")
         self.model = model.strip()
@@ -495,7 +510,7 @@ def create_vision_provider(
         return LocalOpenAICompatProvider(
             base_url=config.local_vision_base_url,
             model=config.local_vision_model,
-            timeout_seconds=config.vision_timeout_seconds,
+            timeout_seconds=config.local_vision_timeout_seconds,
         )
     if selected == "cloud":
         provider = CloudVisionProvider(

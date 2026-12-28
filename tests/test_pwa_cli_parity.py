@@ -9,6 +9,7 @@ Verifies:
 
 from __future__ import annotations
 
+import base64
 import json
 import shutil
 import subprocess
@@ -27,6 +28,7 @@ PWA_CRYPTO_JS = REPO_ROOT / "pwa" / "js" / "crypto.js"
 PWA_SCHEMA_JS = REPO_ROOT / "pwa" / "js" / "schema.js"
 PWA_ECONOMICS_JS = REPO_ROOT / "pwa" / "js" / "economics.js"
 PWA_TARGET_EDITOR_JS = REPO_ROOT / "pwa" / "js" / "target_editor.js"
+PWA_ZIP_READER_JS = REPO_ROOT / "pwa" / "js" / "zip_reader.js"
 
 
 def _require_node_exe() -> str:
@@ -526,3 +528,72 @@ console.log(
     assert parsed_backup["target_profile"]["targets"][7]["est_unit_price_eur"] == pytest.approx(
         115.5
     )
+
+
+def test_python_export_phone_pack_zip_unpacked_by_pwa_zip_reader(tmp_path: Path) -> None:
+    """Python wardrobe_phone_pack.zip must unpack 1:1 in PWA zip_reader.js under Node 22."""
+    db = WardrobeDB(tmp_path / "wardrobe.db")
+    db.init_schema()
+    media_dir = tmp_path / "media_webp"
+    g1, g2 = _seed_sample_garments(db, media_dir)
+
+    # Give each garment distinct realistic RIFF...WEBP bytes to confirm exact byte parity.
+    webp1_bytes = b"RIFF\x1c\x00\x00\x00WEBPVP8 \x10\x00\x00\x00GARMENT_ONE_DATA"
+    webp2_bytes = b"RIFF\x1c\x00\x00\x00WEBPVP8 \x10\x00\x00\x00GARMENT_TWO_DATA"
+    (media_dir / f"{g1.id}.webp").write_bytes(webp1_bytes)
+    (media_dir / f"{g2.id}.webp").write_bytes(webp2_bytes)
+
+    out_dir = tmp_path / "exports"
+    summary = export_wardrobe_bundle(
+        db=db,
+        target_profile_path=DEFAULT_TARGET_PROFILE,
+        media_webp_dir=media_dir,
+        out_dir=out_dir,
+    )
+    assert summary.pack_zip_path.is_file()
+
+    unpack_script = """
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const [zipReaderPath, zipPath] = process.argv.slice(2);
+const { extractPhonePackZip } = await import(pathToFileURL(zipReaderPath).href);
+const rawBuffer = fs.readFileSync(zipPath);
+const arrayBuffer = rawBuffer.buffer.slice(
+  rawBuffer.byteOffset,
+  rawBuffer.byteOffset + rawBuffer.byteLength,
+);
+const extracted = await extractPhonePackZip(arrayBuffer);
+const mediaBase64 = {};
+for (const entry of extracted.mediaEntries) {
+  mediaBase64[entry.id] = Buffer.from(entry.bytes).toString("base64");
+}
+console.log(
+  JSON.stringify({
+    computedSha256: extracted.computedSha256,
+    itemCount: extracted.bundle.items.length,
+    missingMediaIds: extracted.missingMediaIds,
+    orphanMediaFiles: extracted.orphanMediaFiles,
+    mediaBase64,
+  }),
+);
+"""
+    proc = _run_node_esm(
+        tmp_path,
+        "unpack_phone_pack.mjs",
+        unpack_script,
+        [str(PWA_ZIP_READER_JS), str(summary.pack_zip_path)],
+    )
+    assert proc.returncode == 0, (
+        "Node zip_reader.js extraction failed:\n"
+        f"STDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+    )
+
+    result = json.loads(proc.stdout.strip())
+    assert result["computedSha256"] == summary.bundle_sha256
+    assert result["itemCount"] == 2
+    assert result["missingMediaIds"] == []
+    assert result["orphanMediaFiles"] == []
+
+    assert base64.b64decode(result["mediaBase64"][g1.id]) == webp1_bytes
+    assert base64.b64decode(result["mediaBase64"][g2.id]) == webp2_bytes

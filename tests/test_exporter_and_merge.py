@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,7 @@ from cli.exporter import (
     load_target_profile,
     merge_phone_backup,
 )
+from cli.main import main as cli_main
 from cli.schemas import Garment, utc_now_iso
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -97,6 +99,62 @@ def test_export_writes_valid_bundle_sha256_and_copies_webp(tmp_path: Path) -> No
     recomputed = compute_bundle_sha256(written["target_profile"], written["items"])
     assert written["bundle_sha256"] == summary.bundle_sha256 == recomputed
     assert written["currency"] == "EUR"
+
+    # Verify 1-file ZIP phone pack (ZIP_STORED, deterministic POSIX paths, exact bytes)
+    assert summary.pack_zip_path == out_dir / "wardrobe_phone_pack.zip"
+    assert summary.pack_zip_path.is_file()
+    assert summary.pack_zip_size_bytes == summary.pack_zip_path.stat().st_size
+    assert summary.pack_zip_size_bytes > 0
+
+    with zipfile.ZipFile(summary.pack_zip_path, mode="r") as zf:
+        assert zf.testzip() is None
+        names = zf.namelist()
+        assert names == ["wardrobe_bundle.json", f"media_webp/{garment.id}.webp"]
+        for info in zf.infolist():
+            assert info.compress_type == zipfile.ZIP_STORED
+            assert "\\" not in info.filename
+        assert zf.read("wardrobe_bundle.json") == summary.bundle_path.read_bytes()
+        assert (
+            zf.read(f"media_webp/{garment.id}.webp")
+            == (media_dir / f"{garment.id}.webp").read_bytes()
+        )
+
+
+def test_cli_export_json_includes_pack_zip_fields(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`cli.main export` JSON output must include pack_zip_path and pack_zip_size_bytes."""
+    data_dir = tmp_path / "data"
+    db = WardrobeDB(data_dir / "wardrobe.db")
+    db.init_schema()
+    media_dir = data_dir / "media_webp"
+    g1 = _seed_garment(db, media_dir, sha_char="a")
+    g2 = _seed_garment(db, media_dir, sha_char="b")
+    out_dir = tmp_path / "exports"
+
+    exit_code = cli_main(
+        [
+            "export",
+            "--data-dir",
+            str(data_dir),
+            "--out-dir",
+            str(out_dir),
+            "--target-profile",
+            str(DEFAULT_TARGET_PROFILE),
+        ]
+    )
+    assert exit_code == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    pack_zip = Path(payload["pack_zip_path"])
+    assert pack_zip == out_dir / "wardrobe_phone_pack.zip"
+    assert pack_zip.is_file()
+    assert payload["pack_zip_size_bytes"] == pack_zip.stat().st_size
+
+    with zipfile.ZipFile(pack_zip, mode="r") as zf:
+        expected_media = sorted([f"media_webp/{g1.id}.webp", f"media_webp/{g2.id}.webp"])
+        assert zf.namelist() == ["wardrobe_bundle.json", *expected_media]
 
 
 def test_merge_rejects_corrupted_backup_checksum_fail_closed(tmp_path: Path) -> None:
