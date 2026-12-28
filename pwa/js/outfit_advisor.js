@@ -868,6 +868,69 @@ export function recommendOutfits(options, garments, laundryState = null) {
 }
 
 /**
+ * Fail-closed normalization of saved Lookbook outfits loaded from IndexedDB or Master backups.
+ */
+export function normalizeSavedOutfits(raw) {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const normalized = [];
+  const seenIds = new Set();
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      continue;
+    }
+    if (typeof entry.id !== "string" || !entry.id.trim()) {
+      continue;
+    }
+    const id = entry.id.trim();
+    if (seenIds.has(id)) {
+      continue;
+    }
+    if (typeof entry.occasion !== "string" || !VALID_OCCASIONS.includes(entry.occasion)) {
+      continue;
+    }
+    if (!Array.isArray(entry.garment_ids)) {
+      continue;
+    }
+    const garmentIds = [];
+    const seenGids = new Set();
+    for (const gid of entry.garment_ids) {
+      if (typeof gid === "string" && gid.trim() && !seenGids.has(gid.trim())) {
+        const cleanGid = gid.trim();
+        seenGids.add(cleanGid);
+        garmentIds.push(cleanGid);
+      }
+    }
+    if (garmentIds.length === 0) {
+      continue;
+    }
+    const name =
+      typeof entry.name === "string" && entry.name.trim()
+        ? entry.name.trim().slice(0, 100)
+        : `Любима визия (${OCCASION_LABELS[entry.occasion]})`;
+    const signature =
+      typeof entry.signature === "string" && entry.signature.trim()
+        ? entry.signature.trim()
+        : buildOutfitSignature(garmentIds);
+    const createdAt =
+      typeof entry.created_at === "string" && entry.created_at.trim()
+        ? entry.created_at.trim()
+        : utcNowIso();
+    seenIds.add(id);
+    normalized.push({
+      id,
+      name,
+      occasion: entry.occasion,
+      garment_ids: garmentIds,
+      signature,
+      created_at: createdAt,
+    });
+  }
+  return normalized;
+}
+
+/**
  * Create a validated Lookbook ("Любима визия") entry for IndexedDB `meta["saved_outfits"]`.
  */
 export function createSavedOutfit({

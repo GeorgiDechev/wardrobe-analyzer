@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   BackupError,
+  checkUnsyncedLocalChanges,
   importPcBundleText,
   restoreMasterBackupText,
 } from "../js/backup.js";
@@ -11,15 +12,19 @@ import {
   buildSignedBundle,
   canonicalStringify,
   computeBundleSha256,
+  formatNumberForJson,
   serializeBundleForExport,
   verifyBundleIntegrity,
 } from "../js/crypto.js";
 import {
   DEFAULT_TARGET_PROFILE,
+  MAX_PRICE_EUR,
   SchemaValidationError,
   cloneDefaultTargetProfile,
   createPhoneGarment,
+  validateClientState,
   validateGarment,
+  validateTargetProfileEntry,
 } from "../js/schema.js";
 
 function sampleGarment(overrides = {}) {
@@ -200,4 +205,110 @@ test("Fail-closed import/restore never mutates storage when JSON or SHA-256 is i
     ChecksumMismatchError,
   );
   assert.equal(replaceCalled, false);
+});
+
+test("formatNumberForJson matches Python json.dumps(float) across edge cases without invalid '1e+21.0'", () => {
+  assert.equal(formatNumberForJson(0.0, true), "0.0");
+  assert.equal(formatNumberForJson(-0.0, true), "-0.0");
+  assert.equal(formatNumberForJson(1e-5, true), "1e-05");
+  assert.equal(formatNumberForJson(1e-6, true), "1e-06");
+  assert.equal(formatNumberForJson(1e16, true), "1e+16");
+  assert.equal(formatNumberForJson(1e21, true), "1e+21");
+  assert.equal(formatNumberForJson(12.5, true), "12.5");
+  assert.equal(formatNumberForJson(1000000.0, true), "1000000.0");
+
+  const payload = canonicalStringify({
+    purchase_price_eur: 1e21,
+    est_unit_price_eur: 1000000,
+    ai_confidence: 1e-5,
+  });
+  assert.equal(
+    payload,
+    '{"ai_confidence":1e-05,"est_unit_price_eur":1000000.0,"purchase_price_eur":1e+21}',
+  );
+  assert.doesNotThrow(() => JSON.parse(payload));
+});
+
+test("MAX_PRICE_EUR cap rejects prices above 1,000,000 EUR and validateClientState forbids unknown keys", async () => {
+  assert.equal(MAX_PRICE_EUR, 1_000_000.0);
+  assert.doesNotThrow(() => validateGarment(sampleGarment({ purchase_price_eur: MAX_PRICE_EUR })));
+  assert.throws(
+    () => validateGarment(sampleGarment({ purchase_price_eur: MAX_PRICE_EUR + 0.01 })),
+    SchemaValidationError,
+  );
+  assert.throws(
+    () =>
+      validateTargetProfileEntry({
+        category: "outerwear",
+        season: "winter",
+        min_qty: 1,
+        ideal_qty: 2,
+        max_qty: 3,
+        est_unit_price_eur: MAX_PRICE_EUR + 1,
+      }),
+    SchemaValidationError,
+  );
+
+  // client_state rejects unknown keys and non-finite values, and does NOT change bundle_sha256
+  assert.throws(
+    () => validateClientState({ laundry_state: { items: {} }, rogue_key: 1 }),
+    SchemaValidationError,
+  );
+  assert.throws(
+    () => validateClientState({ savings_budget_state: { annual_budget_eur: Number.NaN } }),
+    SchemaValidationError,
+  );
+
+  const item = sampleGarment();
+  const baseBundle = await buildSignedBundle({
+    targetProfile: DEFAULT_TARGET_PROFILE,
+    items: [item],
+    exportedAt: "2026-12-28T12:00:00Z",
+  });
+  const withClientState = await buildSignedBundle({
+    targetProfile: DEFAULT_TARGET_PROFILE,
+    items: [item],
+    exportedAt: "2026-12-28T12:00:00Z",
+    clientState: { laundry_state: { items: {} }, saved_outfits: [] },
+  });
+  assert.equal(withClientState.bundle_sha256, baseBundle.bundle_sha256);
+});
+
+test("checkUnsyncedLocalChanges handles demo mode, clean state, modified items, and local-only camera items", () => {
+  const g1 = sampleGarment({ id: "aaaaaaaaaaaaaaaa", updated_at: "2026-12-28T10:00:00Z" });
+  const g2 = sampleGarment({
+    id: "bbbbbbbbbbbbbbbb",
+    file_sha256: "b".repeat(64),
+    updated_at: "2026-12-28T12:30:00Z",
+  });
+
+  // Demo mode always safe
+  assert.deepEqual(
+    checkUnsyncedLocalChanges([g1, g2], [], "2026-12-20T00:00:00Z", true),
+    { hasUnsynced: false, modifiedCount: 0, localOnlyCount: 0 },
+  );
+
+  // Empty wardrobe always safe
+  assert.deepEqual(
+    checkUnsyncedLocalChanges([], [g1], null, false),
+    { hasUnsynced: false, modifiedCount: 0, localOnlyCount: 0 },
+  );
+
+  // Clean synced state
+  assert.deepEqual(
+    checkUnsyncedLocalChanges([g1], [g1], "2026-12-28T11:00:00Z", false),
+    { hasUnsynced: false, modifiedCount: 0, localOnlyCount: 0 },
+  );
+
+  // Modified item after lastBackupAt
+  assert.deepEqual(
+    checkUnsyncedLocalChanges([g1, g2], [g1, g2], "2026-12-28T11:00:00Z", false),
+    { hasUnsynced: true, modifiedCount: 1, localOnlyCount: 0 },
+  );
+
+  // Local-only camera item + never backed up
+  assert.deepEqual(
+    checkUnsyncedLocalChanges([g1, g2], [g1], null, false),
+    { hasUnsynced: true, modifiedCount: 2, localOnlyCount: 1 },
+  );
 });

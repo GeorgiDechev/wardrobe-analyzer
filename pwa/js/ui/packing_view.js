@@ -11,14 +11,16 @@
 import { LAUNDRY_META_KEY, normalizeLaundryState } from "../laundry.js";
 import {
   CLIMATE_LABELS,
+  PACKING_META_KEY,
   TRIP_TYPE_LABELS,
   VALID_CLIMATES,
   VALID_TRIP_TYPES,
   generateCarryOnCapsule,
+  normalizePackingListState,
 } from "../packing.js";
 import { CATEGORY_LABELS, SEASON_LABELS, STATUS_LABELS, utcNowIso } from "../schema.js";
 
-export const PACKING_META_KEY = "active_packing_list";
+export { PACKING_META_KEY };
 
 function escapeHtml(value) {
   return String(value)
@@ -38,47 +40,7 @@ const PLACEHOLDER_SVG = `
 
 const DAY_PRESETS = Object.freeze([3, 5, 7]);
 
-function normalizeSavedState(saved) {
-  if (!saved || typeof saved !== "object") {
-    return null;
-  }
-  const opts = saved.options && typeof saved.options === "object" ? saved.options : {};
-  const days =
-    Number.isInteger(opts.days) && opts.days >= 1 && opts.days <= 14 ? opts.days : 5;
-  const climate = VALID_CLIMATES.includes(opts.climate) ? opts.climate : "mild";
-  const tripType = VALID_TRIP_TYPES.includes(opts.trip_type) ? opts.trip_type : "city";
-  const includeRainLayer = Boolean(opts.include_rain_layer);
-  const includeLaundry = Boolean(opts.include_laundry);
-
-  const items = Array.isArray(saved.items)
-    ? saved.items.filter((entry) => entry && typeof entry.garment_id === "string")
-    : [];
-  const checkedIds = Array.isArray(saved.checked_ids)
-    ? saved.checked_ids.filter((id) => typeof id === "string")
-    : [];
-
-  return {
-    options: {
-      days,
-      climate,
-      trip_type: tripType,
-      include_rain_layer: includeRainLayer,
-      include_laundry: includeLaundry,
-    },
-    items,
-    checked_ids: checkedIds,
-    cohesion_score_pct:
-      typeof saved.cohesion_score_pct === "number" && Number.isFinite(saved.cohesion_score_pct)
-        ? saved.cohesion_score_pct
-        : null,
-    missing_slots: Array.isArray(saved.missing_slots) ? saved.missing_slots : [],
-    excluded_unavailable: Array.isArray(saved.excluded_unavailable)
-      ? saved.excluded_unavailable
-      : [],
-    excluded_laundry: Array.isArray(saved.excluded_laundry) ? saved.excluded_laundry : [],
-    generated_at: typeof saved.generated_at === "string" ? saved.generated_at : null,
-  };
-}
+const normalizeSavedState = normalizePackingListState;
 
 export function renderPackingView(
   container,

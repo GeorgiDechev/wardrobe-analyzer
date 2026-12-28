@@ -5,7 +5,7 @@
  *   - Registers the offline-first Service Worker
  */
 
-import { exportMasterBackup, triggerJsonDownload } from "./backup.js";
+import { exportMasterBackupZip, triggerBlobDownload } from "./backup.js";
 import { dbApi } from "./db.js";
 import {
   DEMO_MODE_META_KEY,
@@ -17,7 +17,7 @@ import { calculateWardrobeEconomics } from "./economics.js";
 import { analyzeWardrobe, formatEur } from "./engine.js";
 import { calculateWardrobeHealthScore } from "./health_score.js";
 import { LAUNDRY_META_KEY, normalizeLaundryState, pruneLaundryState } from "./laundry.js";
-import { SAVED_OUTFITS_META_KEY } from "./outfit_advisor.js";
+import { SAVED_OUTFITS_META_KEY, normalizeSavedOutfits } from "./outfit_advisor.js";
 import {
   SAVINGS_BUDGET_META_KEY,
   calculateYearFinancialSummary,
@@ -198,7 +198,7 @@ function openDemoConfirmModal(safetyReason) {
   const backupBtn = document.createElement("button");
   backupBtn.type = "button";
   backupBtn.className = "btn btn-blue btn-full";
-  backupBtn.textContent = "Първо свали Master Backup (JSON)";
+  backupBtn.textContent = "Първо свали Master Backup (.zip)";
 
   const confirmBtn = document.createElement("button");
   confirmBtn.type = "button";
@@ -220,8 +220,8 @@ function openDemoConfirmModal(safetyReason) {
 
   backupBtn.addEventListener("click", async () => {
     try {
-      const result = await exportMasterBackup(dbApi);
-      triggerJsonDownload(result.filename, result.jsonText);
+      const result = await exportMasterBackupZip(dbApi);
+      triggerBlobDownload(result.filename, result.blob);
       showToast(`Свален Master Backup: ${result.filename}`, "success");
     } catch (err) {
       showToast(`Грешка при бекъп: ${err.message}`, "error");
@@ -318,6 +318,7 @@ function renderActiveView({ preserveFocusId = null } = {}) {
       demoModeActive: state.demoModeActive,
       feedback: state.dataFeedback,
       dbApi,
+      modalRoot,
       actions,
     });
   } else if (state.activeTab === "review") {
@@ -353,9 +354,7 @@ async function syncDataInBackground() {
   state.meta = meta;
   state.demoModeActive = Boolean(meta[DEMO_MODE_META_KEY]);
   state.laundry = pruneLaundryState(normalizeLaundryState(meta[LAUNDRY_META_KEY]), garments);
-  state.savedOutfits = Array.isArray(meta[SAVED_OUTFITS_META_KEY])
-    ? meta[SAVED_OUTFITS_META_KEY]
-    : [];
+  state.savedOutfits = normalizeSavedOutfits(meta[SAVED_OUTFITS_META_KEY]);
   state.savingsBudget = normalizeSavingsBudgetState(meta[SAVINGS_BUDGET_META_KEY]);
   state.analysis = analyzeWardrobe(garments, targetProfile);
   state.economics = calculateWardrobeEconomics(garments, nowIso);

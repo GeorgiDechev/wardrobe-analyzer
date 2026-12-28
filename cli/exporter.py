@@ -15,7 +15,7 @@ from pydantic import ValidationError
 
 from cli.db import WardrobeDB
 from cli.image_proc import atomic_write_bytes
-from cli.schemas import TargetProfile, WardrobeBundle, utc_now_iso
+from cli.schemas import ClientState, TargetProfile, WardrobeBundle, utc_now_iso
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +51,28 @@ class MergeSummary:
     updated_count: int
     inserted_count: int
     total_count: int
+    imported_media_count: int = 0
+    target_profile_updated: bool = False
+    target_profile_path: Path | None = None
+
+
+def _is_valid_webp_bytes(data: bytes) -> bool:
+    """Return True if bytes start with a valid RIFF....WEBP container header."""
+    return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+
+
+def _validate_zip_member_path(entry_path: str) -> None:
+    """Fail-closed zip-slip guard for archive member paths."""
+    if not entry_path:
+        raise BundleError("ZIP backup contains an empty entry path.")
+    if "\x00" in entry_path:
+        raise BundleError(f"ZIP backup entry path contains NUL byte: {entry_path!r}")
+    if ".." in entry_path:
+        raise BundleError(f"Zip-slip rejected (contains '..'): {entry_path!r}")
+    if entry_path.startswith("/") or entry_path.startswith("\\") or "\\" in entry_path:
+        raise BundleError(f"Zip-slip rejected (invalid slash): {entry_path!r}")
+    if ":" in entry_path:
+        raise BundleError(f"Zip-slip rejected (contains ':'): {entry_path!r}")
 
 
 def compute_bundle_sha256(
@@ -143,12 +165,21 @@ def export_wardrobe_bundle(
 ) -> ExportSummary:
     """Export target_profile + SQLite garments into an atomic bundle with SHA-256 checksum.
 
-    Copies all referenced WebP files into <out_dir>/media_webp/ atomically and writes
-    <out_dir>/wardrobe_bundle.json atomically via sibling .tmp + os.replace.
-    Also writes a deterministic 1-file <out_dir>/wardrobe_phone_pack.zip (ZIP_STORED).
+    Copies all referenced WebP files into <out_dir>/media_webp/ atomically, removes
+    stale WebP files from previous exports, and writes <out_dir>/wardrobe_bundle.json
+    atomically via sibling .tmp + os.replace. Also writes a deterministic 1-file
+    <out_dir>/wardrobe_phone_pack.zip (ZIP_STORED).
     """
     target_profile = load_target_profile(target_profile_path)
     items = db.list_garments()
+
+    stored_client_state = db.get_app_meta("client_state")
+    client_state_model: ClientState | None = None
+    if stored_client_state is not None:
+        try:
+            client_state_model = ClientState.model_validate(stored_client_state)
+        except ValidationError as exc:
+            raise BundleError(f"Stored app_meta client_state failed validation: {exc}") from exc
 
     target_profile_dict = target_profile.model_dump(mode="json")
     items_list = [item.model_dump(mode="json") for item in items]
@@ -161,6 +192,7 @@ def export_wardrobe_bundle(
         bundle_sha256=bundle_sha256,
         target_profile=target_profile,
         items=items,
+        client_state=client_state_model,
     )
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -170,6 +202,7 @@ def export_wardrobe_bundle(
     copied_media = 0
     missing_media = 0
     copied_webp_entries: dict[str, bytes] = {}
+    active_webp_filenames: set[str] = set()
     for item in items:
         if not item.image_rel_path:
             missing_media += 1
@@ -185,6 +218,7 @@ def export_wardrobe_bundle(
             dst_webp = media_out_dir / webp_filename
             atomic_write_bytes(dst_webp, webp_bytes)
             copied_webp_entries[f"media_webp/{webp_filename}"] = webp_bytes
+            active_webp_filenames.add(webp_filename)
             copied_media += 1
         else:
             missing_media += 1
@@ -194,10 +228,23 @@ def export_wardrobe_bundle(
                 src_webp,
             )
 
+    for existing_webp in sorted(media_out_dir.glob("*.webp")):
+        if existing_webp.is_file() and existing_webp.name not in active_webp_filenames:
+            existing_webp.unlink()
+
+    bundle_dict = bundle.model_dump(mode="json")
+    if bundle.client_state is None:
+        bundle_dict.pop("client_state", None)
+    else:
+        bundle_dict["client_state"] = bundle.client_state.model_dump(
+            mode="json",
+            exclude_unset=True,
+        )
+
     bundle_path = out_dir / "wardrobe_bundle.json"
     canonical_json = (
         json.dumps(
-            bundle.model_dump(mode="json"),
+            bundle_dict,
             sort_keys=True,
             indent=2,
             ensure_ascii=False,
@@ -226,20 +273,12 @@ def export_wardrobe_bundle(
     )
 
 
-def merge_phone_backup(*, db: WardrobeDB, backup_path: Path) -> MergeSummary:
-    """Verify bundle_sha256 fail-closed and merge phone Master backup into SQLite.
-
-    Any JSON corruption, schema error, or checksum mismatch raises BundleError /
-    BundleChecksumError BEFORE modifying SQLite.
-    """
-    if not backup_path.is_file():
-        raise BundleError(f"Backup bundle file not found: {backup_path}")
-
-    try:
-        raw_data = json.loads(backup_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise BundleError(f"Failed to parse backup JSON at {backup_path}: {exc}") from exc
-
+def _validate_and_parse_bundle(
+    raw_data: Any,
+    *,
+    backup_path: Path,
+) -> tuple[WardrobeBundle, str]:
+    """Validate bundle schema and verify canonical SHA-256 digest (fail-closed)."""
     if not isinstance(raw_data, dict):
         raise BundleError(f"Backup JSON root must be an object, got {type(raw_data).__name__}")
 
@@ -266,8 +305,156 @@ def merge_phone_backup(*, db: WardrobeDB, backup_path: Path) -> MergeSummary:
             f"declared={bundle.bundle_sha256}, computed={computed_sha256}"
         )
 
+    return bundle, computed_sha256
+
+
+def _read_backup_zip(
+    backup_path: Path,
+) -> tuple[WardrobeBundle, str, dict[str, bytes]]:
+    """Fail-closed read & verification of a phone Master Backup .zip archive."""
+    try:
+        zf_ctx = zipfile.ZipFile(backup_path, mode="r")
+    except (OSError, zipfile.BadZipFile) as exc:
+        raise BundleError(f"Failed to open backup ZIP at {backup_path}: {exc}") from exc
+
+    with zf_ctx as zf:
+        seen_names: set[str] = set()
+        for info in zf.infolist():
+            _validate_zip_member_path(info.filename)
+            if info.filename in seen_names:
+                raise BundleError(f"Duplicate ZIP entry path detected: {info.filename!r}")
+            seen_names.add(info.filename)
+
+        bad_member = zf.testzip()
+        if bad_member is not None:
+            raise BundleError(f"ZIP integrity check (CRC-32) failed for entry: {bad_member!r}")
+
+        if "wardrobe_bundle.json" not in seen_names:
+            raise BundleError(
+                "Backup ZIP archive is missing required 'wardrobe_bundle.json' entry."
+            )
+
+        bundle_info = zf.getinfo("wardrobe_bundle.json")
+        if bundle_info.is_dir():
+            raise BundleError("Backup ZIP entry 'wardrobe_bundle.json' must be a file.")
+
+        try:
+            raw_json_text = zf.read(bundle_info).decode("utf-8")
+            raw_data = json.loads(raw_json_text)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, zipfile.BadZipFile) as exc:
+            raise BundleError(
+                f"Failed to parse wardrobe_bundle.json inside {backup_path}: {exc}"
+            ) from exc
+
+        bundle, computed_sha256 = _validate_and_parse_bundle(raw_data, backup_path=backup_path)
+        bundle_item_ids = {item.id for item in bundle.items}
+        verified_webp_by_id: dict[str, bytes] = {}
+
+        for name in sorted(seen_names):
+            info = zf.getinfo(name)
+            if info.is_dir():
+                continue
+            if not name.startswith("media_webp/") or not name.lower().endswith(".webp"):
+                continue
+            filename = name[len("media_webp/") :]
+            if not filename or "/" in filename or len(filename) <= 5:
+                raise BundleError(f"Invalid WebP entry path inside backup ZIP: {name!r}")
+            webp_bytes = zf.read(info)
+            if not _is_valid_webp_bytes(webp_bytes):
+                raise BundleError(
+                    f"Corrupted WebP image inside backup ZIP (missing RIFF/WEBP): {name!r}"
+                )
+            garment_id = filename[:-5]
+            if garment_id in bundle_item_ids:
+                verified_webp_by_id[garment_id] = webp_bytes
+
+    return bundle, computed_sha256, verified_webp_by_id
+
+
+def merge_phone_backup(
+    *,
+    db: WardrobeDB,
+    backup_path: Path,
+    target_profile_path: Path | None = None,
+    media_webp_dir: Path | None = None,
+) -> MergeSummary:
+    """Verify bundle_sha256 fail-closed and merge phone Master backup (.zip or .json).
+
+    Any JSON/ZIP corruption, zip-slip path, invalid WebP signature, schema error,
+    or checksum mismatch raises BundleError / BundleChecksumError BEFORE modifying
+    SQLite, target_profile.json, or local WebP media.
+    """
+    if not backup_path.is_file():
+        raise BundleError(f"Backup bundle file not found: {backup_path}")
+
+    try:
+        with backup_path.open("rb") as handle:
+            magic = handle.read(4)
+    except OSError as exc:
+        raise BundleError(f"Failed to read backup file header at {backup_path}: {exc}") from exc
+
+    is_zip = backup_path.suffix.lower() == ".zip" or magic.startswith(
+        (b"PK\x03\x04", b"PK\x05\x06")
+    )
+
+    if is_zip:
+        bundle, computed_sha256, verified_webp_by_id = _read_backup_zip(backup_path)
+    else:
+        try:
+            raw_data = json.loads(backup_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise BundleError(f"Failed to parse backup JSON at {backup_path}: {exc}") from exc
+        bundle, computed_sha256 = _validate_and_parse_bundle(raw_data, backup_path=backup_path)
+        verified_webp_by_id = {}
+
+    effective_media_dir = (
+        media_webp_dir if media_webp_dir is not None else (db.db_path.parent / "media_webp")
+    )
+
+    imported_media_count = 0
+    for garment_id, webp_bytes in verified_webp_by_id.items():
+        dst_webp = effective_media_dir / f"{garment_id}.webp"
+        if not dst_webp.is_file():
+            atomic_write_bytes(dst_webp, webp_bytes)
+            imported_media_count += 1
+
+    items_to_upsert = []
+    for item in bundle.items:
+        canonical_rel_path = f"media_webp/{item.id}.webp"
+        has_media = (
+            item.id in verified_webp_by_id
+            or (effective_media_dir / f"{item.id}.webp").is_file()
+        )
+        if has_media and item.image_rel_path != canonical_rel_path:
+            item = item.model_copy(update={"image_rel_path": canonical_rel_path})
+        items_to_upsert.append(item)
+
+    client_state_payload = (
+        bundle.client_state.model_dump(mode="json", exclude_unset=True)
+        if bundle.client_state is not None
+        else None
+    )
+
     db.init_schema()
-    counts = db.upsert_from_master_backup(bundle.items)
+    counts = db.upsert_from_master_backup(
+        items_to_upsert,
+        client_state=client_state_payload,
+        client_state_updated_at=bundle.exported_at,
+    )
+
+    target_profile_updated = False
+    if target_profile_path is not None:
+        profile_json = (
+            json.dumps(
+                bundle.target_profile.model_dump(mode="json"),
+                sort_keys=True,
+                indent=2,
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
+        atomic_write_bytes(target_profile_path, profile_json.encode("utf-8"))
+        target_profile_updated = True
 
     return MergeSummary(
         backup_path=backup_path,
@@ -275,4 +462,7 @@ def merge_phone_backup(*, db: WardrobeDB, backup_path: Path) -> MergeSummary:
         updated_count=counts.updated,
         inserted_count=counts.inserted,
         total_count=counts.total,
+        imported_media_count=imported_media_count,
+        target_profile_updated=target_profile_updated,
+        target_profile_path=target_profile_path,
     )
