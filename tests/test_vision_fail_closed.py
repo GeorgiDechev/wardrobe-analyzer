@@ -173,3 +173,46 @@ def test_local_provider_does_not_fallback_to_cloud() -> None:
     )
     with pytest.raises(VisionProviderError, match="healthcheck failed"):
         local_provider.healthcheck()
+
+
+def test_local_provider_honors_local_vision_timeout_sec_and_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Local provider must honor LOCAL_VISION_TIMEOUT_SEC > VISION_TIMEOUT_SEC > default 120.0."""
+    for env_key in (
+        "LOCAL_VISION_TIMEOUT_SEC",
+        "LOCAL_VISION_TIMEOUT_SECONDS",
+        "VISION_TIMEOUT_SEC",
+        "VISION_TIMEOUT_SECONDS",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+    monkeypatch.setenv("VISION_PROVIDER", "local")
+
+    # 1) No timeout env vars -> local defaults to 120.0s (not 30.0s)
+    default_cfg = load_config(project_root=tmp_path, load_dotenv_file=False)
+    default_provider = create_vision_provider(default_cfg, provider_override="local")
+    assert isinstance(default_provider, LocalOpenAICompatProvider)
+    assert default_provider.timeout_seconds == pytest.approx(120.0)
+    assert default_cfg.vision_timeout_seconds == pytest.approx(30.0)
+
+    # 2) VISION_TIMEOUT_SEC fallback when LOCAL_VISION_TIMEOUT_SEC is unset
+    monkeypatch.setenv("VISION_TIMEOUT_SEC", "75")
+    fallback_cfg = load_config(project_root=tmp_path, load_dotenv_file=False)
+    fallback_provider = create_vision_provider(fallback_cfg, provider_override="local")
+    assert isinstance(fallback_provider, LocalOpenAICompatProvider)
+    assert fallback_provider.timeout_seconds == pytest.approx(75.0)
+
+    # 3) LOCAL_VISION_TIMEOUT_SEC takes highest priority for local provider (e.g. Ollama cold start)
+    monkeypatch.setenv("LOCAL_VISION_TIMEOUT_SEC", "180")
+    monkeypatch.setenv("VISION_TIMEOUT_SECONDS", "30")
+    local_cfg = load_config(project_root=tmp_path, load_dotenv_file=False)
+    local_provider = create_vision_provider(local_cfg, provider_override="local")
+    assert isinstance(local_provider, LocalOpenAICompatProvider)
+    assert local_provider.timeout_seconds == pytest.approx(180.0)
+
+    # 4) Fail-closed validation rejects non-positive or non-finite timeout values
+    for bad_value in ("0", "-15", "nan", "inf", "not-a-number"):
+        monkeypatch.setenv("LOCAL_VISION_TIMEOUT_SEC", bad_value)
+        with pytest.raises(ConfigError, match="LOCAL_VISION_TIMEOUT_SEC"):
+            load_config(project_root=tmp_path, load_dotenv_file=False)

@@ -3,6 +3,7 @@
     Cold-Start pilot readiness check before transferring exports to OnePlus 13 PWA.
 .DESCRIPTION
     Runs `python -m cli.main stats` via `.venv`, verifies `data\exports\wardrobe_bundle.json`,
+    checks `data\exports\wardrobe_phone_pack.zip` (1-file Android pack),
     counts WebP images in `data\exports\media_webp\`, and outputs a clear readiness summary.
 #>
 [CmdletBinding()]
@@ -36,6 +37,22 @@ try {
 
     $BundlePath = Join-Path $ExportDir "wardrobe_bundle.json"
     $BundleExists = Test-Path $BundlePath -PathType Leaf
+    $PackZipPath = Join-Path $ExportDir "wardrobe_phone_pack.zip"
+    $PackZipExists = Test-Path $PackZipPath -PathType Leaf
+    $PackZipSizeBytes = if ($PackZipExists) { (Get-Item $PackZipPath).Length } else { 0 }
+    $PackZipNonEmpty = $PackZipExists -and ($PackZipSizeBytes -gt 0)
+    $PackZipSizeLabel = if (-not $PackZipExists) {
+        "MISSING"
+    }
+    elseif ($PackZipSizeBytes -le 0) {
+        "EMPTY (0 KB)"
+    }
+    elseif ($PackZipSizeBytes -ge 1MB) {
+        "{0:N2} MB" -f ($PackZipSizeBytes / 1MB)
+    }
+    else {
+        "{0:N1} KB" -f ($PackZipSizeBytes / 1KB)
+    }
     $MediaDir = Join-Path $ExportDir "media_webp"
     $WebpFiles = @()
     if (Test-Path $MediaDir -PathType Container) {
@@ -70,6 +87,7 @@ try {
     Write-Host ""
     Write-Host "=== Export Bundle Check ===" -ForegroundColor Yellow
     Write-Host ("  Bundle file:     {0} ({1})" -f $BundlePath, $(if ($BundleExists) { "OK" } else { "MISSING" }))
+    Write-Host ("  Phone ZIP pack:  {0} ({1})" -f $PackZipPath, $PackZipSizeLabel)
     Write-Host ("  WebP media dir:  {0} ({1} .webp files)" -f $MediaDir, $WebpCount)
     Write-Host ""
 
@@ -85,6 +103,10 @@ try {
         $Issues += "Export bundle '$BundlePath' is missing (run .\scripts\export_to_phone.ps1)."
     }
 
+    if (-not $PackZipNonEmpty) {
+        $Issues += "1-file phone pack '$PackZipPath' is missing or empty (run .\scripts\export_to_phone.ps1)."
+    }
+
     if ($Stats.total_garments -gt 0 -and $WebpCount -eq 0) {
         $Issues += "No .webp files found in '$MediaDir' (re-run .\scripts\export_to_phone.ps1)."
     }
@@ -94,7 +116,7 @@ try {
         if ($Stats.by_review_state.needs_review -gt 0) {
             Write-Host ("  Note: {0} garment(s) marked 'needs_review' — use the 'За ревю' Rapid Triage Queue on the phone after import." -f $Stats.by_review_state.needs_review) -ForegroundColor Cyan
         }
-        Write-Host "  Next steps: Copy '$BundlePath' and '$MediaDir' to OnePlus 13 -> open PWA -> 'Данни' -> Import." -ForegroundColor Gray
+        Write-Host ("  Next steps (1-file import on OnePlus 13): Copy '{0}' ({1}) to OnePlus 13 -> open PWA -> 'Данни' -> tap 'Импортирай пакет от PC (.zip)'." -f $PackZipPath, $PackZipSizeLabel) -ForegroundColor Gray
     }
     else {
         Write-Host "[NOT READY] Pilot package has missing prerequisites:" -ForegroundColor Red

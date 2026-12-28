@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +17,8 @@ DEFAULT_LOCAL_BASE_URL = "http://127.0.0.1:11434/v1"
 DEFAULT_LOCAL_MODEL = "qwen2.5vl:7b"
 DEFAULT_CLOUD_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_CLOUD_MODEL = "gemini-2.5-flash"
+DEFAULT_VISION_TIMEOUT_SECONDS = 30.0
+DEFAULT_LOCAL_VISION_TIMEOUT_SECONDS = 120.0
 
 
 class ConfigError(ValueError):
@@ -41,6 +44,7 @@ class AppConfig:
     cloud_vision_model: str
     vision_timeout_seconds: float
     vision_min_confidence: float
+    local_vision_timeout_seconds: float = DEFAULT_LOCAL_VISION_TIMEOUT_SECONDS
     image_max_side_px: int = 1024
     image_webp_quality: int = 80
 
@@ -62,6 +66,26 @@ def _parse_float(env_name: str, default: float) -> float:
         return float(raw.strip())
     except ValueError as exc:
         raise ConfigError(f"Environment variable {env_name} must be a number, got {raw!r}") from exc
+
+
+def _parse_positive_finite_float(env_names: tuple[str, ...], default: float) -> float:
+    """Parse the first populated float env var in priority order (positive finite, fail-closed)."""
+    for env_name in env_names:
+        raw = os.getenv(env_name)
+        if raw is None or not raw.strip():
+            continue
+        try:
+            value = float(raw.strip())
+        except ValueError as exc:
+            raise ConfigError(
+                f"Environment variable {env_name} must be a number, got {raw!r}"
+            ) from exc
+        if not math.isfinite(value) or value <= 0:
+            raise ConfigError(
+                f"Environment variable {env_name} must be a positive finite number, got {value}"
+            )
+        return value
+    return default
 
 
 def load_config(
@@ -97,12 +121,22 @@ def load_config(
         or "config/target_profile.json",
     )
 
-    timeout_seconds = _parse_float("VISION_TIMEOUT_SECONDS", 30.0)
+    timeout_seconds = _parse_positive_finite_float(
+        ("VISION_TIMEOUT_SEC", "VISION_TIMEOUT_SECONDS"),
+        DEFAULT_VISION_TIMEOUT_SECONDS,
+    )
+    local_timeout_seconds = _parse_positive_finite_float(
+        (
+            "LOCAL_VISION_TIMEOUT_SEC",
+            "LOCAL_VISION_TIMEOUT_SECONDS",
+            "VISION_TIMEOUT_SEC",
+            "VISION_TIMEOUT_SECONDS",
+        ),
+        DEFAULT_LOCAL_VISION_TIMEOUT_SECONDS,
+    )
     min_confidence = _parse_float("VISION_MIN_CONFIDENCE", 0.70)
 
-    if timeout_seconds <= 0:
-        raise ConfigError(f"VISION_TIMEOUT_SECONDS must be > 0, got {timeout_seconds}")
-    if not (0.0 <= min_confidence <= 1.0):
+    if not math.isfinite(min_confidence) or not (0.0 <= min_confidence <= 1.0):
         raise ConfigError(
             f"VISION_MIN_CONFIDENCE must be within [0.0, 1.0], got {min_confidence}"
         )
@@ -130,6 +164,7 @@ def load_config(
         cloud_vision_model=os.getenv("CLOUD_VISION_MODEL", DEFAULT_CLOUD_MODEL).strip(),
         vision_timeout_seconds=timeout_seconds,
         vision_min_confidence=min_confidence,
+        local_vision_timeout_seconds=local_timeout_seconds,
     )
 
 

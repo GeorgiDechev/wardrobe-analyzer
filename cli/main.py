@@ -430,6 +430,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "item_count": summary.item_count,
                         "media_out_dir": str(summary.media_out_dir),
                         "missing_media_count": summary.missing_media_count,
+                        "pack_zip_path": str(summary.pack_zip_path),
+                        "pack_zip_size_bytes": summary.pack_zip_size_bytes,
                     },
                     indent=2,
                     sort_keys=True,

@@ -1,9 +1,10 @@
 ﻿<#
 .SYNOPSIS
-    1-click Windows 11 export of wardrobe_bundle.json and WebP media for the phone PWA.
+    1-click Windows 11 export of wardrobe_bundle.json, WebP media, and 1-file ZIP pack for the phone PWA.
 .DESCRIPTION
     Atomically generates data\exports\wardrobe_bundle.json (with canonical SHA-256
-    checksum) and copies normalized WebP garment photos to data\exports\media_webp\.
+    checksum), copies normalized WebP garment photos to data\exports\media_webp\,
+    and creates a single-file data\exports\wardrobe_phone_pack.zip for 1-tap Android import.
 #>
 [CmdletBinding()]
 param(
@@ -33,7 +34,8 @@ try {
         throw "Export command failed with exit code $LASTEXITCODE."
     }
 
-    Write-Host "[wardrobe-analyzer] Export complete. Transfer '$OutDir' to your phone PWA." -ForegroundColor Green
+    $PackZipPath = Join-Path $OutDir "wardrobe_phone_pack.zip"
+    Write-Host "[wardrobe-analyzer] Export complete. Transfer the single file '$PackZipPath' to your phone and import it in PWA -> 'Данни' -> 'Импортирай пакет от PC (.zip)'." -ForegroundColor Green
 }
 finally {
     Pop-Location

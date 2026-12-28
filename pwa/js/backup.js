@@ -13,6 +13,7 @@ import {
 } from "./crypto.js";
 import { dbApi } from "./db.js";
 import { utcNowIso } from "./schema.js";
+import { extractPhonePackZip, isValidWebpBytes } from "./zip_reader.js";
 
 export class BackupError extends Error {
   constructor(message, cause) {
@@ -97,6 +98,77 @@ export async function restoreMasterBackupText(jsonText, storage = dbApi) {
 }
 
 /**
+ * Import a 1-file PC-exported `wardrobe_phone_pack.zip` (fail-closed).
+ *
+ * Validates the ZIP archive, CRC-32 checksums, `wardrobe_bundle.json` SHA-256,
+ * and every WebP image signature BEFORE modifying IndexedDB.
+ */
+export async function importPhonePackZip(db, fileOrBuffer) {
+  const storage = db || dbApi;
+  if (!fileOrBuffer) {
+    throw new BackupError("Не е избран .zip пакет за импорт.");
+  }
+
+  let arrayBuffer;
+  if (typeof fileOrBuffer.arrayBuffer === "function") {
+    arrayBuffer = await fileOrBuffer.arrayBuffer();
+  } else if (fileOrBuffer instanceof ArrayBuffer || ArrayBuffer.isView(fileOrBuffer)) {
+    arrayBuffer = fileOrBuffer;
+  } else {
+    throw new BackupError("Невалиден входен формат за .zip пакет.");
+  }
+
+  // Fail-closed: extract & verify everything BEFORE touching IndexedDB.
+  const extracted = await extractPhonePackZip(arrayBuffer);
+  const importedAt = utcNowIso();
+
+  const mediaRecords = extracted.mediaEntries.map((entry) => {
+    const blob =
+      entry.blob ||
+      (typeof Blob === "function" ? new Blob([entry.bytes], { type: "image/webp" }) : null);
+    if (!blob || blob.size === 0) {
+      throw new BackupError(`Невалиден WebP blob за снимка ${entry.filename}.`);
+    }
+    return {
+      image_rel_path: `media_webp/${entry.filename}`,
+      blob,
+      mime_type: "image/webp",
+      updated_at: importedAt,
+    };
+  });
+
+  const summary = await storage.replaceAllFromBundle({
+    targetProfile: extracted.bundle.target_profile,
+    items: extracted.bundle.items,
+    schemaVersion: extracted.bundle.schema_version,
+    importTimestamp: importedAt,
+  });
+
+  let mediaLoadedCount = 0;
+  if (mediaRecords.length > 0) {
+    mediaLoadedCount = await storage.putMediaBatch(mediaRecords);
+  }
+
+  if (typeof storage.setMeta === "function") {
+    const wasDemoActive =
+      typeof storage.getMeta === "function"
+        ? Boolean(await storage.getMeta("demo_mode_active"))
+        : true;
+    if (wasDemoActive) {
+      await storage.setMeta("demo_mode_active", false);
+    }
+  }
+
+  return {
+    itemCount: summary.itemCount,
+    mediaLoadedCount,
+    missingMediaIds: extracted.missingMediaIds,
+    orphanMediaFiles: extracted.orphanMediaFiles,
+    computedSha256: extracted.computedSha256,
+  };
+}
+
+/**
  * Import selected WebP files (or `media_webp/` folder) into IndexedDB `media` store.
  */
 export async function importWebpMediaFiles(fileList, storage = dbApi) {
@@ -119,6 +191,14 @@ export async function importWebpMediaFiles(fileList, storage = dbApi) {
     if (file.size === 0) {
       throw new BackupError(`Открит е празен (0 B) WebP файл: ${baseName}`);
     }
+    if (typeof file.slice === "function" && typeof file.slice(0, 12).arrayBuffer === "function") {
+      const headerBuffer = await file.slice(0, 12).arrayBuffer();
+      if (!isValidWebpBytes(headerBuffer)) {
+        throw new BackupError(
+          `Повреден WebP файл (липсва RIFF/WEBP сигнатура): ${baseName}`,
+        );
+      }
+    }
     validRecords.push({
       image_rel_path: `media_webp/${baseName}`,
       blob: file,
@@ -129,6 +209,29 @@ export async function importWebpMediaFiles(fileList, storage = dbApi) {
 
   if (validRecords.length === 0) {
     throw new BackupError("Сред избраните файлове няма валидни .webp изображения.");
+  }
+
+  if (typeof storage.getAllGarments === "function") {
+    const existingGarments = await storage.getAllGarments();
+    if (Array.isArray(existingGarments) && existingGarments.length > 0) {
+      const knownPaths = new Set(
+        existingGarments.map((g) => g.image_rel_path).filter(Boolean),
+      );
+      const knownIds = new Set(existingGarments.map((g) => g.id));
+      let matchedCount = 0;
+      for (const rec of validRecords) {
+        const baseName = rec.image_rel_path.slice("media_webp/".length);
+        const garmentId = baseName.slice(0, -5);
+        if (knownPaths.has(rec.image_rel_path) || knownIds.has(garmentId)) {
+          matchedCount += 1;
+        }
+      }
+      if (matchedCount === 0) {
+        throw new BackupError(
+          "Избраните WebP файлове не съвпадат с никое garment ID в базата (Android често преименува файловете през галерията). Използвай 1-тап бутона „Импортирай пакет от PC (.zip)“ с файла wardrobe_phone_pack.zip.",
+        );
+      }
+    }
   }
 
   const importedCount = await storage.putMediaBatch(validRecords);
