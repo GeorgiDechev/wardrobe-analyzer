@@ -7,6 +7,7 @@
 export const SCHEMA_VERSION = "1.0";
 export const SUPPORTED_SCHEMA_VERSIONS = Object.freeze(["1.0", "1.0.0"]);
 export const CURRENCY = "EUR";
+export const MAX_PRICE_EUR = 1_000_000.0;
 
 export const VALID_CATEGORIES = Object.freeze([
   "tshirt",
@@ -243,6 +244,13 @@ const TARGET_PROFILE_ALLOWED_KEYS = new Set([
   "targets",
 ]);
 
+const CLIENT_STATE_ALLOWED_KEYS = new Set([
+  "laundry_state",
+  "saved_outfits",
+  "savings_budget_state",
+  "active_packing_list",
+]);
+
 const BUNDLE_ALLOWED_KEYS = new Set([
   "schema_version",
   "exported_at",
@@ -250,6 +258,7 @@ const BUNDLE_ALLOWED_KEYS = new Set([
   "bundle_sha256",
   "target_profile",
   "items",
+  "client_state",
 ]);
 
 const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/;
@@ -348,6 +357,87 @@ function assertFiniteNumber(value, label, { min = -Infinity, max = Infinity } = 
   return value;
 }
 
+function assertFiniteJsonValue(value, label) {
+  if (value === null || value === undefined || typeof value === "boolean" || typeof value === "string") {
+    return;
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new SchemaValidationError(`${label} must not contain NaN or Infinity.`);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      assertFiniteJsonValue(value[i], `${label}[${i}]`);
+    }
+    return;
+  }
+  if (typeof value === "object") {
+    for (const [k, v] of Object.entries(value)) {
+      assertFiniteJsonValue(v, `${label}.${k}`);
+    }
+    return;
+  }
+  throw new SchemaValidationError(`${label} contains unsupported value type "${typeof value}".`);
+}
+
+/**
+ * Validate optional v2 `client_state` object carried in Master backups and multi-batch sync.
+ * Rejects unknown top-level keys and non-finite numeric values (fail-closed).
+ */
+export function validateClientState(raw, contextLabel = "ClientState") {
+  assertPlainObject(raw, contextLabel);
+  assertNoUnknownKeys(raw, CLIENT_STATE_ALLOWED_KEYS, contextLabel);
+
+  const normalized = {};
+
+  if (Object.prototype.hasOwnProperty.call(raw, "laundry_state") && raw.laundry_state !== undefined) {
+    if (raw.laundry_state !== null) {
+      assertPlainObject(raw.laundry_state, `${contextLabel}.laundry_state`);
+      assertFiniteJsonValue(raw.laundry_state, `${contextLabel}.laundry_state`);
+    }
+    normalized.laundry_state = raw.laundry_state;
+  }
+
+  if (Object.prototype.hasOwnProperty.call(raw, "saved_outfits") && raw.saved_outfits !== undefined) {
+    if (raw.saved_outfits !== null) {
+      if (!Array.isArray(raw.saved_outfits)) {
+        throw new SchemaValidationError(`${contextLabel}.saved_outfits must be an array or null.`);
+      }
+      raw.saved_outfits.forEach((entry, idx) => {
+        assertPlainObject(entry, `${contextLabel}.saved_outfits[${idx}]`);
+        assertFiniteJsonValue(entry, `${contextLabel}.saved_outfits[${idx}]`);
+      });
+    }
+    normalized.saved_outfits = raw.saved_outfits;
+  }
+
+  if (
+    Object.prototype.hasOwnProperty.call(raw, "savings_budget_state") &&
+    raw.savings_budget_state !== undefined
+  ) {
+    if (raw.savings_budget_state !== null) {
+      assertPlainObject(raw.savings_budget_state, `${contextLabel}.savings_budget_state`);
+      assertFiniteJsonValue(raw.savings_budget_state, `${contextLabel}.savings_budget_state`);
+    }
+    normalized.savings_budget_state = raw.savings_budget_state;
+  }
+
+  if (
+    Object.prototype.hasOwnProperty.call(raw, "active_packing_list") &&
+    raw.active_packing_list !== undefined
+  ) {
+    if (raw.active_packing_list !== null) {
+      assertPlainObject(raw.active_packing_list, `${contextLabel}.active_packing_list`);
+      assertFiniteJsonValue(raw.active_packing_list, `${contextLabel}.active_packing_list`);
+    }
+    normalized.active_packing_list = raw.active_packing_list;
+  }
+
+  return normalized;
+}
+
 /**
  * Validate and normalize a Garment record (fail-closed, extra="forbid").
  * Always preserves all 4 v2 Cost-Per-Wear & Rotation fields.
@@ -409,7 +499,7 @@ export function validateGarment(raw, contextLabel = "Garment") {
     purchasePriceEur = assertFiniteNumber(
       raw.purchase_price_eur,
       `${contextLabel}.purchase_price_eur`,
-      { min: 0.0 },
+      { min: 0.0, max: MAX_PRICE_EUR },
     );
   }
   const purchaseDate = assertNullableString(raw.purchase_date, `${contextLabel}.purchase_date`);
@@ -465,7 +555,7 @@ export function validateTargetProfileEntry(raw, contextLabel = "TargetProfileEnt
   const estUnitPriceEur = assertFiniteNumber(
     raw.est_unit_price_eur,
     `${contextLabel}.est_unit_price_eur`,
-    { min: 0.0 },
+    { min: 0.0, max: MAX_PRICE_EUR },
   );
 
   if (!(minQty <= idealQty && idealQty <= maxQty)) {
@@ -581,7 +671,7 @@ export function validateBundleStructure(raw, contextLabel = "WardrobeBundle") {
     validateGarment(item, `${contextLabel}.items[${idx}]`),
   );
 
-  return {
+  const result = {
     schema_version: schemaVersion,
     exported_at: exportedAt,
     currency: CURRENCY,
@@ -589,6 +679,12 @@ export function validateBundleStructure(raw, contextLabel = "WardrobeBundle") {
     target_profile: targetProfile,
     items,
   };
+
+  if (raw.client_state !== undefined && raw.client_state !== null) {
+    result.client_state = validateClientState(raw.client_state, `${contextLabel}.client_state`);
+  }
+
+  return result;
 }
 
 /**

@@ -29,6 +29,7 @@ PWA_SCHEMA_JS = REPO_ROOT / "pwa" / "js" / "schema.js"
 PWA_ECONOMICS_JS = REPO_ROOT / "pwa" / "js" / "economics.js"
 PWA_TARGET_EDITOR_JS = REPO_ROOT / "pwa" / "js" / "target_editor.js"
 PWA_ZIP_READER_JS = REPO_ROOT / "pwa" / "js" / "zip_reader.js"
+PWA_ZIP_WRITER_JS = REPO_ROOT / "pwa" / "js" / "zip_writer.js"
 
 
 def _require_node_exe() -> str:
@@ -280,8 +281,17 @@ console.log(JSON.stringify({ bundle_sha256: signed.bundle_sha256, newId }));
     assert inserted_phone.notes == "Ново яке от магазина"
 
     # 2) Full CLI invocation: `python -m cli.main merge-backup --backup ...`
+    profile_copy = tmp_path / "target_profile.json"
     exit_code = cli_main(
-        ["merge-backup", "--backup", str(phone_backup_path), "--data-dir", str(data_dir)]
+        [
+            "merge-backup",
+            "--backup",
+            str(phone_backup_path),
+            "--data-dir",
+            str(data_dir),
+            "--target-profile",
+            str(profile_copy),
+        ]
     )
     assert exit_code == 0
 
@@ -381,8 +391,17 @@ console.log(JSON.stringify({ bundle_sha256: signed.bundle_sha256, newId }));
     )
     js_result = json.loads(proc.stdout.strip())
 
+    profile_copy = tmp_path / "target_profile.json"
     merge_code = cli_main(
-        ["merge-backup", "--backup", str(phone_backup_path), "--data-dir", str(data_dir)]
+        [
+            "merge-backup",
+            "--backup",
+            str(phone_backup_path),
+            "--data-dir",
+            str(data_dir),
+            "--target-profile",
+            str(profile_copy),
+        ]
     )
     assert merge_code == 0
     merge_out = json.loads(capsys.readouterr().out)
@@ -509,8 +528,17 @@ console.log(
     assert merge_summary.inserted_count == 0
 
     # Full CLI merge-backup verification
+    profile_copy = tmp_path / "target_profile.json"
     merge_code = cli_main(
-        ["merge-backup", "--backup", str(edited_backup_path), "--data-dir", str(data_dir)]
+        [
+            "merge-backup",
+            "--backup",
+            str(edited_backup_path),
+            "--data-dir",
+            str(data_dir),
+            "--target-profile",
+            str(profile_copy),
+        ]
     )
     assert merge_code == 0
     merge_out = json.loads(capsys.readouterr().out)
@@ -597,3 +625,306 @@ console.log(
 
     assert base64.b64decode(result["mediaBase64"][g1.id]) == webp1_bytes
     assert base64.b64decode(result["mediaBase64"][g2.id]) == webp2_bytes
+
+
+def test_e2e_multi_batch_zip_round_trip_preserves_profile_client_state_media_and_float_parity(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Full E2E multi-batch sync: Batch 1 ZIP -> Phone edits + v2 + WebP -> merge -> Batch 2 ZIP."""
+    data_dir = tmp_path / "data"
+    media_dir = data_dir / "media_webp"
+    profile_path = tmp_path / "target_profile.json"
+    profile_path.write_bytes(DEFAULT_TARGET_PROFILE.read_bytes())
+
+    db = WardrobeDB(data_dir / "wardrobe.db")
+    db.init_schema()
+    media_dir.mkdir(parents=True, exist_ok=True)
+
+    # Batch 1: seed item with edge-case Python floats (ai_confidence=1e-5, price=1_000_000.0)
+    sha1 = "a1" * 32
+    g1 = Garment(
+        id=sha1[:16],
+        file_sha256=sha1,
+        image_rel_path=f"media_webp/{sha1[:16]}.webp",
+        category="outerwear",
+        season="winter",
+        color_primary="black",
+        style="smart_casual",
+        status="active",
+        review_state="needs_review",
+        review_reason="low_confidence",
+        ai_confidence=1e-5,
+        notes="Batch 1 екстремни float стойности",
+        purchase_price_eur=1_000_000.0,
+        purchase_date="2026-01-15",
+        wear_count=2,
+        last_worn_at="2026-12-20T09:00:00Z",
+        created_at="2026-01-15T09:00:00Z",
+        updated_at="2026-12-20T09:00:00Z",
+    )
+    g1_webp = b"RIFF\x18\x00\x00\x00WEBPVP8 \x0c\x00\x00\x00BATCH1_ITEM1"
+    db.insert_garment_idempotent(g1)
+    (media_dir / f"{g1.id}.webp").write_bytes(g1_webp)
+
+    batch1_export = export_wardrobe_bundle(
+        db=db,
+        target_profile_path=profile_path,
+        media_webp_dir=media_dir,
+        out_dir=data_dir / "exports_batch1",
+    )
+
+    # Phone unpacks Batch 1 ZIP, edits target_profile, adds v2 client_state + new phone camera WebP
+    phone_sha = "c3" * 32
+    phone_id = phone_sha[:16]
+    phone_webp = b"RIFF\x1a\x00\x00\x00WEBPVP8 \x0e\x00\x00\x00PHONE_NEW_SHOT"
+    master_backup_zip = tmp_path / "wardrobe_master_backup_20261228.zip"
+
+    phone_script = """
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const [
+  zipReaderPath,
+  zipWriterPath,
+  cryptoPath,
+  schemaPath,
+  editorPath,
+  b1ZipPath,
+  outZipPath,
+  phoneSha,
+  phoneWebpB64,
+] = process.argv.slice(2);
+const { extractPhonePackZip } = await import(pathToFileURL(zipReaderPath).href);
+const { buildStoredZip } = await import(pathToFileURL(zipWriterPath).href);
+const { buildSignedBundle, serializeBundleForExport } = await import(
+  pathToFileURL(cryptoPath).href
+);
+const { createPhoneGarment } = await import(pathToFileURL(schemaPath).href);
+const { updateTargetProfileRow } = await import(pathToFileURL(editorPath).href);
+
+const raw = fs.readFileSync(b1ZipPath);
+const extracted = await extractPhonePackZip(raw);
+
+// Edit target_profile on phone
+const editedProfile = updateTargetProfileRow(extracted.bundle.target_profile, 0, {
+  min_qty: 9,
+  max_qty: 15,
+  est_unit_price_eur: 27.5,
+});
+
+// Add new garment captured on phone camera
+const phoneId = phoneSha.slice(0, 16);
+const phoneItem = createPhoneGarment({
+  id: phoneId,
+  file_sha256: phoneSha,
+  image_rel_path: `media_webp/${phoneId}.webp`,
+  category: "tshirt",
+  season: "all_season",
+  color_primary: "white",
+  style: "casual",
+  notes: "Заснета на телефон (E2E)",
+  purchase_price_eur: 24.0,
+  purchase_date: "2026-12-28",
+  now: "2026-12-28T11:00:00Z",
+});
+
+// Populate all 4 v2 client_state keys
+const clientState = {
+  laundry_state: {
+    items: {
+      [phoneId]: { wears_since_wash: 1, in_laundry: true, marked_at: "2026-12-28T11:05:00Z" },
+    },
+  },
+  saved_outfits: [
+    {
+      id: "outfit_e2e_1",
+      name: "Капсула E2E",
+      occasion: "casual",
+      garment_ids: [extracted.bundle.items[0].id, phoneId],
+      signature: [extracted.bundle.items[0].id, phoneId].sort().join("|"),
+      created_at: "2026-12-28T11:06:00Z",
+    },
+  ],
+  savings_budget_state: {
+    annual_budget_eur: 850.0,
+    saved_events: [
+      {
+        id: "save_e2e_1",
+        timestamp: "2026-12-28T11:07:00Z",
+        category: "shoes",
+        season: "winter",
+        color_primary: "brown",
+        price_eur: 110.0,
+        verdict: "STOP",
+        note: "Спестена импулсивна покупка",
+      },
+    ],
+  },
+  active_packing_list: {
+    options: {
+      days: 5,
+      climate: "cold",
+      trip_type: "business",
+      include_rain_layer: true,
+      include_laundry: false,
+    },
+    items: [
+      {
+        garment_id: extracted.bundle.items[0].id,
+        slot_label: "Връхна дреха",
+        transit_wear: true,
+      },
+    ],
+    checked_ids: [extracted.bundle.items[0].id],
+    cohesion_score_pct: 92,
+    missing_slots: [],
+    excluded_unavailable: [],
+    excluded_laundry: [],
+    generated_at: "2026-12-28T11:08:00Z",
+  },
+};
+
+const signed = await buildSignedBundle({
+  targetProfile: editedProfile,
+  items: [...extracted.bundle.items, phoneItem],
+  exportedAt: "2026-12-28T11:10:00Z",
+  clientState,
+});
+
+const phoneWebpBytes = new Uint8Array(Buffer.from(phoneWebpB64, "base64"));
+const zipBytes = buildStoredZip([
+  {
+    name: "wardrobe_bundle.json",
+    bytes: new TextEncoder().encode(serializeBundleForExport(signed)),
+  },
+  { name: `media_webp/${phoneId}.webp`, bytes: phoneWebpBytes },
+]);
+fs.writeFileSync(outZipPath, zipBytes);
+console.log(
+  JSON.stringify({
+    sha256: signed.bundle_sha256,
+    b1Sha256: extracted.computedSha256,
+    clientState,
+  }),
+);
+"""
+    p1 = _run_node_esm(
+        tmp_path,
+        "e2e_phone_step.mjs",
+        phone_script,
+        [
+            str(PWA_ZIP_READER_JS),
+            str(PWA_ZIP_WRITER_JS),
+            str(PWA_CRYPTO_JS),
+            str(PWA_SCHEMA_JS),
+            str(PWA_TARGET_EDITOR_JS),
+            str(batch1_export.pack_zip_path),
+            str(master_backup_zip),
+            phone_sha,
+            base64.b64encode(phone_webp).decode("ascii"),
+        ],
+    )
+    assert p1.returncode == 0, f"Phone E2E step failed:\n{p1.stdout}\n{p1.stderr}"
+    p1_out = json.loads(p1.stdout.strip())
+    assert p1_out["b1Sha256"] == batch1_export.bundle_sha256
+
+    # PC merges phone Master Backup ZIP
+    merge_rc = cli_main(
+        [
+            "merge-backup",
+            "--backup",
+            str(master_backup_zip),
+            "--data-dir",
+            str(data_dir),
+            "--target-profile",
+            str(profile_path),
+        ]
+    )
+    assert merge_rc == 0
+    merge_report = json.loads(capsys.readouterr().out)
+    assert merge_report["bundle_sha256"] == p1_out["sha256"]
+    assert merge_report["target_profile_updated"] is True
+    assert merge_report["imported_media_count"] == 1
+
+    # Batch 2: add another PC photo & export fresh wardrobe_phone_pack.zip
+    sha2 = "d4" * 32
+    g2 = Garment(
+        id=sha2[:16],
+        file_sha256=sha2,
+        image_rel_path=f"media_webp/{sha2[:16]}.webp",
+        category="jeans_pants",
+        season="all_season",
+        color_primary="denim",
+        style="casual",
+        status="active",
+        review_state="ok",
+        review_reason=None,
+        ai_confidence=0.96,
+        notes="Batch 2 нова PC снимка",
+        purchase_price_eur=75.0,
+        purchase_date="2026-12-28",
+        wear_count=0,
+        last_worn_at=None,
+        created_at="2026-12-28T12:00:00Z",
+        updated_at="2026-12-28T12:00:00Z",
+    )
+    g2_webp = b"RIFF\x18\x00\x00\x00WEBPVP8 \x0c\x00\x00\x00BATCH2_ITEM2"
+    db.insert_garment_idempotent(g2)
+    (media_dir / f"{g2.id}.webp").write_bytes(g2_webp)
+
+    batch2_export = export_wardrobe_bundle(
+        db=db,
+        target_profile_path=profile_path,
+        media_webp_dir=media_dir,
+        out_dir=data_dir / "exports_batch2",
+    )
+
+    # Phone unpacks Batch 2 ZIP and verifies everything survived end-to-end
+    verify_script = """
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const [zipReaderPath, b2ZipPath] = process.argv.slice(2);
+const { extractPhonePackZip } = await import(pathToFileURL(zipReaderPath).href);
+const raw = fs.readFileSync(b2ZipPath);
+const extracted = await extractPhonePackZip(raw);
+const media = {};
+for (const m of extracted.mediaEntries) {
+  media[m.id] = Buffer.from(m.bytes).toString("base64");
+}
+console.log(JSON.stringify({
+  computedSha256: extracted.computedSha256,
+  targetRow0: extracted.bundle.target_profile.targets[0],
+  clientState: extracted.bundle.client_state,
+  itemIds: extracted.bundle.items.map((i) => i.id).sort(),
+  missingMediaIds: extracted.missingMediaIds,
+  media,
+}));
+"""
+    p2 = _run_node_esm(
+        tmp_path,
+        "e2e_verify_batch2.mjs",
+        verify_script,
+        [str(PWA_ZIP_READER_JS), str(batch2_export.pack_zip_path)],
+    )
+    assert p2.returncode == 0, f"Batch 2 verify failed:\n{p2.stdout}\n{p2.stderr}"
+    p2_out = json.loads(p2.stdout.strip())
+
+    # 1) Edited target_profile preserved
+    assert p2_out["targetRow0"]["min_qty"] == 9
+    assert p2_out["targetRow0"]["max_qty"] == 15
+    assert p2_out["targetRow0"]["est_unit_price_eur"] == pytest.approx(27.5)
+
+    # 2) All 4 v2 client_state fields preserved
+    assert p2_out["clientState"] == p1_out["clientState"]
+
+    # 3) Phone WebP photo + both PC WebP photos present byte-for-byte
+    assert p2_out["missingMediaIds"] == []
+    assert p2_out["itemIds"] == sorted([g1.id, phone_id, g2.id])
+    assert base64.b64decode(p2_out["media"][g1.id]) == g1_webp
+    assert base64.b64decode(p2_out["media"][phone_id]) == phone_webp
+    assert base64.b64decode(p2_out["media"][g2.id]) == g2_webp
+
+    # 4) SHA-256 parity valid with 1e-5 and 1_000_000.0 EUR
+    assert p2_out["computedSha256"] == batch2_export.bundle_sha256

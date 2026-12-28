@@ -8,11 +8,18 @@
  */
 
 import {
+  canShareBackupFile,
+  checkUnsyncedLocalChanges,
+  commitExtractedPhonePackZip,
+  commitVerifiedBundle,
   exportMasterBackup,
-  importPcBundleText,
-  importPhonePackZip,
+  exportMasterBackupZip,
   importWebpMediaFiles,
-  restoreMasterBackupText,
+  parseAndVerifyBundleText,
+  parseAndVerifyPhonePackZip,
+  restoreMasterBackupFile,
+  shareOrDownloadBackupZip,
+  triggerBlobDownload,
   triggerJsonDownload,
 } from "../backup.js";
 import { renderTargetEditorSection } from "./target_editor_view.js";
@@ -43,6 +50,7 @@ export function renderDataView(
     demoModeActive = false,
     feedback: initialFeedback = null,
     dbApi,
+    modalRoot = null,
     actions,
   },
 ) {
@@ -53,6 +61,112 @@ export function renderDataView(
     if (typeof actions.setDataFeedback === "function") {
       actions.setDataFeedback(next);
     }
+  };
+
+  const openDirtyStateConfirmModal = (unsynced, onConfirmOverwrite) => {
+    const targetModal = modalRoot || document.getElementById("modal-root");
+    if (!targetModal) {
+      return;
+    }
+    targetModal.innerHTML = "";
+    const sheet = document.createElement("div");
+    sheet.className = "modal-sheet";
+
+    const header = document.createElement("div");
+    header.className = "modal-header";
+    const title = document.createElement("h2");
+    title.id = "modal-title";
+    title.className = "section-title text-surplus";
+    title.textContent = "Несинхронизирани промени на телефона";
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "btn";
+    closeBtn.textContent = "Затвори";
+    header.appendChild(title);
+    header.appendChild(closeBtn);
+
+    const detailsParts = [];
+    if (unsynced.modifiedCount > 0) {
+      detailsParts.push(`${unsynced.modifiedCount} променени след последния бекъп`);
+    }
+    if (unsynced.localOnlyCount > 0) {
+      detailsParts.push(`${unsynced.localOnlyCount} нови локални дрехи (липсват в PC пакета)`);
+    }
+
+    const warningBox = document.createElement("div");
+    warningBox.className = "status-banner warn";
+    warningBox.textContent =
+      `Открити са несинхронизирани данни: ${detailsParts.join(" и ")}. ` +
+      "Импортът от PC ще презапише текущия гардероб. Първо направи пълен Master Backup (.zip).";
+
+    const backupBtn = document.createElement("button");
+    backupBtn.type = "button";
+    backupBtn.className = "btn btn-zip-primary btn-full";
+    backupBtn.textContent = "Първо свали Master Backup (.zip)";
+
+    const overwriteBtn = document.createElement("button");
+    overwriteBtn.type = "button";
+    overwriteBtn.className = "btn btn-danger btn-full";
+    overwriteBtn.textContent = "Продължи импорта (презапиши)";
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "btn btn-full";
+    cancelBtn.textContent = "Отказ";
+
+    const closeModal = () => {
+      targetModal.classList.add("hidden");
+      targetModal.innerHTML = "";
+    };
+
+    closeBtn.addEventListener("click", closeModal);
+    cancelBtn.addEventListener("click", closeModal);
+
+    backupBtn.addEventListener("click", async () => {
+      backupBtn.disabled = true;
+      try {
+        const result = await exportMasterBackupZip(dbApi);
+        triggerBlobDownload(result.filename, result.blob);
+        closeModal();
+        const message =
+          `Свален Master Backup ${result.filename} (${result.itemCount} дрехи, ${result.mediaCount} WebP снимки). ` +
+          "Сега можеш безопасно да импортираш новия пакет от PC.";
+        setFeedback({ ok: true, text: message });
+        await actions.reloadData({
+          toast: `Свален Master Backup: ${result.filename}`,
+          toastType: "success",
+          stayOnCurrentTab: true,
+        });
+      } catch (err) {
+        backupBtn.disabled = false;
+        actions.showToast(`Грешка при Master Backup (.zip): ${err.message}`, "error");
+      }
+    });
+
+    overwriteBtn.addEventListener("click", async () => {
+      overwriteBtn.disabled = true;
+      try {
+        await onConfirmOverwrite();
+        closeModal();
+      } catch (err) {
+        overwriteBtn.disabled = false;
+        setFeedback({
+          ok: false,
+          text: `Импортът е отхвърлен (fail-closed — базата НЕ е променена): ${err.message}`,
+        });
+        actions.showToast(`Импортът е отхвърлен: ${err.message}`, "error");
+        closeModal();
+        paint();
+      }
+    });
+
+    sheet.appendChild(header);
+    sheet.appendChild(warningBox);
+    sheet.appendChild(backupBtn);
+    sheet.appendChild(overwriteBtn);
+    sheet.appendChild(cancelBtn);
+    targetModal.appendChild(sheet);
+    targetModal.classList.remove("hidden");
   };
 
   const paint = () => {
@@ -161,28 +275,52 @@ export function renderDataView(
         <div>
           <h2 class="section-title">2. Master Backup (SHA-256 EUR)</h2>
           <p class="section-hint">
-            Експортира пълния гардероб + таргет профил с валиден каноничен SHA-256.
-            100% съвместим с <code>python -m cli.main merge-backup --backup ...</code>.
+            Експортира пълния гардероб, таргет профил, v2 състояния (пране, визии, бюджет, раница)
+            и телефонните WebP снимки. 100% съвместим с <code>python -m cli.main merge-backup --backup ...</code>.
           </p>
         </div>
 
-        <button id="export-backup-btn" type="button" class="btn btn-primary btn-full">
-          Експортирай Master Backup (JSON)
+        <button id="export-backup-zip-btn" type="button" class="btn btn-zip-primary btn-full">
+          Свали пълен Master Backup (.zip)
         </button>
+
+        ${
+          canShareBackupFile()
+            ? `
+              <button id="share-backup-zip-btn" type="button" class="btn btn-blue btn-full">
+                Сподели Backup (.zip)
+              </button>
+            `
+            : ""
+        }
+
+        <details class="advanced-import-details">
+          <summary class="advanced-import-summary">Съвместим JSON бекъп (без снимки)</summary>
+          <div class="advanced-import-body action-stack">
+            <button id="export-backup-btn" type="button" class="btn btn-primary btn-full">
+              Експортирай Master Backup (JSON)
+            </button>
+          </div>
+        </details>
       </section>
 
       <section class="card action-stack">
         <div>
-          <h2 class="section-title">3. Restore от Backup (Fail-Closed)</h2>
+          <h2 class="section-title">3. Възстанови Backup (Fail-Closed)</h2>
           <p class="section-hint">
-            При грешен SHA-256, повредена структура или невалидна схема възстановяването се
-            отказва напълно и текущите данни в IndexedDB остават непокътнати.
+            Приема както пълен <code>.zip</code> Master Backup (снимки + v2 данни), така и
+            <code>.json</code>. При грешен SHA-256 или повредена схема текущата база остава непокътната.
           </p>
         </div>
 
-        <input id="restore-backup-input" class="file-input-hidden" type="file" accept=".json,application/json">
+        <input
+          id="restore-backup-input"
+          class="file-input-hidden"
+          type="file"
+          accept=".zip,.json,application/zip,application/x-zip-compressed,application/json,application/octet-stream"
+        >
         <label for="restore-backup-input" class="btn btn-danger btn-full">
-          Възстанови от Backup JSON
+          Възстанови Backup (.zip / .json)
         </label>
       </section>
 
@@ -244,22 +382,42 @@ export function renderDataView(
         event.target.value = "";
         if (!file) return;
         try {
-          const summary = await importPhonePackZip(dbApi, file);
-          const hasMissing = summary.missingMediaIds.length > 0;
-          const missingNote = hasMissing
-            ? ` Внимание: липсват ${summary.missingMediaIds.length} WebP снимки в ZIP пакета.`
-            : "";
-          const message = `Заредени ${summary.itemCount} дрехи и ${summary.mediaLoadedCount}/${summary.itemCount} WebP снимки (SHA-256 валиден).${missingNote}`;
-          setFeedback({
-            ok: true,
-            warn: hasMissing,
-            text: message,
-          });
-          await actions.reloadData({
-            toast: message,
-            toastType: hasMissing ? "warn" : "success",
-            stayOnCurrentTab: true,
-          });
+          const extracted = await parseAndVerifyPhonePackZip(file);
+          const executeZipImport = async () => {
+            const summary = await commitExtractedPhonePackZip(dbApi, extracted);
+            const hasMissing = summary.missingMediaIds.length > 0;
+            const missingNote = hasMissing
+              ? ` Внимание: липсват ${summary.missingMediaIds.length} WebP снимки в ZIP пакета.`
+              : "";
+            const message = `Заредени ${summary.itemCount} дрехи и ${summary.mediaLoadedCount}/${summary.itemCount} WebP снимки (SHA-256 валиден).${missingNote}`;
+            setFeedback({
+              ok: true,
+              warn: hasMissing,
+              text: message,
+            });
+            await actions.reloadData({
+              toast: message,
+              toastType: hasMissing ? "warn" : "success",
+              stayOnCurrentTab: true,
+            });
+          };
+
+          const [currentGarments, lastBackupAt, isDemoActive] = await Promise.all([
+            dbApi.getAllGarments(),
+            dbApi.getMeta("last_backup_at"),
+            dbApi.getMeta("demo_mode_active"),
+          ]);
+          const unsynced = checkUnsyncedLocalChanges(
+            currentGarments,
+            extracted.bundle.items,
+            lastBackupAt,
+            Boolean(isDemoActive),
+          );
+          if (unsynced.hasUnsynced) {
+            openDirtyStateConfirmModal(unsynced, executeZipImport);
+            return;
+          }
+          await executeZipImport();
         } catch (err) {
           setFeedback({
             ok: false,
@@ -279,16 +437,36 @@ export function renderDataView(
         if (!file) return;
         try {
           const text = await file.text();
-          const summary = await importPcBundleText(text, dbApi);
-          setFeedback({
-            ok: true,
-            text: `Успешен импорт на ${summary.itemCount} дрехи. SHA-256 потвърден (${summary.bundleSha256.slice(0, 12)}…).`,
-          });
-          await actions.reloadData({
-            toast: `Импортирани ${summary.itemCount} дрехи (SHA-256 OK).`,
-            toastType: "success",
-            stayOnCurrentTab: true,
-          });
+          const verified = await parseAndVerifyBundleText(text);
+          const executeBundleImport = async () => {
+            const summary = await commitVerifiedBundle(dbApi, verified);
+            setFeedback({
+              ok: true,
+              text: `Успешен импорт на ${summary.itemCount} дрехи. SHA-256 потвърден (${summary.bundleSha256.slice(0, 12)}…).`,
+            });
+            await actions.reloadData({
+              toast: `Импортирани ${summary.itemCount} дрехи (SHA-256 OK).`,
+              toastType: "success",
+              stayOnCurrentTab: true,
+            });
+          };
+
+          const [currentGarments, lastBackupAt, isDemoActive] = await Promise.all([
+            dbApi.getAllGarments(),
+            dbApi.getMeta("last_backup_at"),
+            dbApi.getMeta("demo_mode_active"),
+          ]);
+          const unsynced = checkUnsyncedLocalChanges(
+            currentGarments,
+            verified.bundle.items,
+            lastBackupAt,
+            Boolean(isDemoActive),
+          );
+          if (unsynced.hasUnsynced) {
+            openDirtyStateConfirmModal(unsynced, executeBundleImport);
+            return;
+          }
+          await executeBundleImport();
         } catch (err) {
           setFeedback({
             ok: false,
@@ -337,6 +515,64 @@ export function renderDataView(
       webpDirInput.addEventListener("change", handleWebpImport);
     }
 
+    const exportZipBtn = container.querySelector("#export-backup-zip-btn");
+    if (exportZipBtn) {
+      exportZipBtn.addEventListener("click", async () => {
+        try {
+          const result = await exportMasterBackupZip(dbApi);
+          triggerBlobDownload(result.filename, result.blob);
+          setFeedback({
+            ok: true,
+            text: `Свален пълен бекъп ${result.filename} (${result.itemCount} дрехи, ${result.mediaCount} WebP снимки, SHA-256: ${result.sha256.slice(0, 12)}…).`,
+          });
+          await actions.reloadData({
+            toast: `Свален Master Backup (.zip): ${result.filename}`,
+            toastType: "success",
+            stayOnCurrentTab: true,
+          });
+        } catch (err) {
+          setFeedback({
+            ok: false,
+            text: `Грешка при експорт на пълен бекъп (.zip): ${err.message}`,
+          });
+          actions.showToast(`Грешка при ZIP бекъп: ${err.message}`, "error");
+          paint();
+        }
+      });
+    }
+
+    const shareZipBtn = container.querySelector("#share-backup-zip-btn");
+    if (shareZipBtn) {
+      shareZipBtn.addEventListener("click", async () => {
+        try {
+          const result = await exportMasterBackupZip(dbApi);
+          const outcome = await shareOrDownloadBackupZip(result);
+          const actionText =
+            outcome.method === "shared"
+              ? `Споделен пълен бекъп ${result.filename}`
+              : outcome.method === "cancelled"
+                ? `Споделянето е отменено (${result.filename} е подготвен)`
+                : `Свален пълен бекъп ${result.filename}`;
+          setFeedback({
+            ok: true,
+            text: `${actionText} (${result.itemCount} дрехи, ${result.mediaCount} WebP снимки, SHA-256: ${result.sha256.slice(0, 12)}…).`,
+          });
+          await actions.reloadData({
+            toast: actionText,
+            toastType: outcome.method === "cancelled" ? "info" : "success",
+            stayOnCurrentTab: true,
+          });
+        } catch (err) {
+          setFeedback({
+            ok: false,
+            text: `Грешка при споделяне на бекъп (.zip): ${err.message}`,
+          });
+          actions.showToast(`Грешка при споделяне: ${err.message}`, "error");
+          paint();
+        }
+      });
+    }
+
     const exportBtn = container.querySelector("#export-backup-btn");
     if (exportBtn) {
       exportBtn.addEventListener("click", async () => {
@@ -370,14 +606,15 @@ export function renderDataView(
         event.target.value = "";
         if (!file) return;
         try {
-          const text = await file.text();
-          const summary = await restoreMasterBackupText(text, dbApi);
+          const summary = await restoreMasterBackupFile(dbApi, file);
+          const mediaNote =
+            summary.format === "zip" ? `, ${summary.mediaLoadedCount} WebP снимки` : "";
           setFeedback({
             ok: true,
-            text: `Базата е възстановена успешно (${summary.itemCount} дрехи, SHA-256: ${summary.bundleSha256.slice(0, 12)}…).`,
+            text: `Базата е възстановена успешно (${summary.itemCount} дрехи${mediaNote}, SHA-256: ${summary.bundleSha256.slice(0, 12)}…).`,
           });
           await actions.reloadData({
-            toast: `Възстановени ${summary.itemCount} дрехи от бекъп.`,
+            toast: `Възстановени ${summary.itemCount} дрехи от ${summary.format.toUpperCase()} бекъп.`,
             toastType: "success",
             stayOnCurrentTab: true,
           });

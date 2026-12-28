@@ -15,6 +15,8 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$env:PYTHONUTF8 = "1"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Push-Location $RepoRoot
@@ -123,6 +125,7 @@ try {
         foreach ($Issue in $Issues) {
             Write-Host ("  - {0}" -f $Issue) -ForegroundColor Red
         }
+        exit 1
     }
 }
 finally {

@@ -7,6 +7,7 @@
 
 import { round2 } from "./economics.js";
 import {
+  MAX_PRICE_EUR,
   SchemaValidationError,
   cloneDefaultTargetProfile,
   validateTargetProfile,
@@ -107,10 +108,11 @@ export function updateTargetProfileRow(targetProfile, rowIndex, patch) {
     if (
       typeof patch.est_unit_price_eur !== "number" ||
       !Number.isFinite(patch.est_unit_price_eur) ||
-      patch.est_unit_price_eur < 0
+      patch.est_unit_price_eur < 0 ||
+      patch.est_unit_price_eur > MAX_PRICE_EUR
     ) {
       throw new SchemaValidationError(
-        `est_unit_price_eur must be a finite number >= 0, got: ${String(patch.est_unit_price_eur)}.`,
+        `est_unit_price_eur must be a finite number between 0 and ${MAX_PRICE_EUR}, got: ${String(patch.est_unit_price_eur)}.`,
       );
     }
     nextUnitPriceEur = round2(patch.est_unit_price_eur);

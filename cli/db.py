@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from cli.schemas import (
     VALID_REVIEW_STATES,
@@ -62,6 +64,13 @@ GARMENTS_SCHEMA_STATEMENTS: tuple[str, ...] = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_garments_review_state ON garments(review_state)",
     "CREATE INDEX IF NOT EXISTS idx_garments_status ON garments(status)",
+    """
+    CREATE TABLE IF NOT EXISTS app_meta (
+        key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
 )
 
 GARMENT_COLUMNS: tuple[str, ...] = (
@@ -135,6 +144,77 @@ class WardrobeDB:
         with self.transaction() as conn:
             for statement in GARMENTS_SCHEMA_STATEMENTS:
                 conn.execute(statement)
+
+    def init_db(self) -> None:
+        """Alias for init_schema() to keep DB initialization entrypoints consistent."""
+        self.init_schema()
+
+    @staticmethod
+    def _upsert_app_meta_in_conn(
+        conn: sqlite3.Connection,
+        key: str,
+        value_dict: dict[str, Any],
+        updated_at: str,
+    ) -> None:
+        """Upsert a JSON object into app_meta within an active SQLite transaction."""
+        cleaned_key = key.strip()
+        if not cleaned_key:
+            raise ValueError("app_meta key must not be empty")
+        if not isinstance(value_dict, dict):
+            raise ValueError(f"app_meta value must be a dict, got {type(value_dict).__name__}")
+        payload = json.dumps(
+            value_dict,
+            sort_keys=True,
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+        conn.execute(
+            """
+            INSERT INTO app_meta (key, value_json, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at = excluded.updated_at
+            """,
+            (cleaned_key, payload, updated_at),
+        )
+
+    def get_app_meta(self, key: str) -> dict[str, Any] | None:
+        """Return a parsed JSON object stored in app_meta, or None when absent."""
+        if not self.db_path.is_file():
+            return None
+        conn = self._connect()
+        try:
+            table_exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_meta'"
+            ).fetchone()
+            if table_exists is None:
+                return None
+            row = conn.execute(
+                "SELECT value_json FROM app_meta WHERE key = ?",
+                (key,),
+            ).fetchone()
+            if row is None:
+                return None
+            parsed = json.loads(str(row["value_json"]))
+            if not isinstance(parsed, dict):
+                raise ValueError(
+                    f"app_meta[{key!r}] must decode to a JSON object, got {type(parsed).__name__}"
+                )
+            return parsed
+        finally:
+            conn.close()
+
+    def set_app_meta(
+        self,
+        key: str,
+        value_dict: dict[str, Any],
+        updated_at: str | None = None,
+    ) -> None:
+        """Atomically persist a JSON object under key in app_meta."""
+        ts = updated_at if updated_at is not None else utc_now_iso()
+        with self.transaction() as conn:
+            self._upsert_app_meta_in_conn(conn, key, value_dict, ts)
 
     def get_journal_mode(self) -> str:
         """Return the active SQLite journal_mode pragma value."""
@@ -306,14 +386,21 @@ class WardrobeDB:
                 )
             return cursor.rowcount == 1
 
-    def upsert_from_master_backup(self, garments: Sequence[Garment]) -> MergeCounts:
+    def upsert_from_master_backup(
+        self,
+        garments: Sequence[Garment],
+        *,
+        client_state: dict[str, Any] | None = None,
+        client_state_updated_at: str | None = None,
+    ) -> MergeCounts:
         """Deterministically merge a phone Master backup into SQLite in one atomic transaction.
 
         For existing garments (matched by id or file_sha256), the phone backup is
         treated as the sole Master and overwrites status, category, season,
         color_primary, style, notes, review_state, review_reason, ai_confidence,
         and all v2 Cost-Per-Wear & Rotation fields. New garments created on the
-        phone are inserted verbatim.
+        phone are inserted verbatim. When client_state is provided, it is persisted
+        atomically under app_meta["client_state"] inside the same transaction.
         """
         updated = 0
         inserted = 0
@@ -373,6 +460,14 @@ class WardrobeDB:
                 else:
                     conn.execute(insert_sql, self._garment_to_params(item))
                     inserted += 1
+
+            if client_state is not None:
+                self._upsert_app_meta_in_conn(
+                    conn,
+                    "client_state",
+                    client_state,
+                    client_state_updated_at or utc_now_iso(),
+                )
 
         return MergeCounts(updated=updated, inserted=inserted)
 

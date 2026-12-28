@@ -79,7 +79,7 @@ export async function getSubtleCrypto() {
 /**
  * Format a JavaScript finite number identically to Python's `json.dumps`.
  */
-function formatNumberForJson(value, asPythonFloat) {
+export function formatNumberForJson(value, asPythonFloat) {
   if (!Number.isFinite(value)) {
     throw new CryptoIntegrityError(`Cannot canonically serialize non-finite number: ${value}`);
   }
@@ -89,12 +89,22 @@ function formatNumberForJson(value, asPythonFloat) {
   if (Object.is(value, -0)) {
     return "-0.0";
   }
-  if (Number.isInteger(value)) {
-    return `${value}.0`;
+  if (value === 0) {
+    return "0.0";
   }
-  const raw = String(value);
-  // Normalize single-digit exponent (e.g. 1e-7 -> 1e-07) to match Python repr(float).
-  return raw.replace(/e([+-])(\d)$/i, "e$10$2");
+  const abs = Math.abs(value);
+  let formatted;
+  if (abs >= 1e16 || abs < 1e-4) {
+    // Match Python json.dumps(float) scientific notation with >= 2 exponent digits (e.g. 1e-05, 1e+16).
+    formatted = value.toExponential().replace(/e([+-])(\d)$/i, "e$10$2");
+  } else {
+    formatted = String(value);
+  }
+  // Append ".0" only when neither a decimal point nor an exponent marker is present.
+  if (!formatted.includes(".") && !/[eE]/.test(formatted)) {
+    formatted = `${formatted}.0`;
+  }
+  return formatted;
 }
 
 function compareLexicographical(a, b) {
@@ -238,6 +248,7 @@ export async function buildSignedBundle({
   targetProfile,
   items,
   exportedAt = utcNowIso(),
+  clientState = undefined,
 }) {
   const validatedProfile = validateTargetProfile(targetProfile);
   const validatedItems = items
@@ -246,14 +257,19 @@ export async function buildSignedBundle({
 
   const bundleSha256 = await computeBundleSha256(validatedProfile, validatedItems);
 
-  return validateBundleStructure({
+  const payload = {
     schema_version: SCHEMA_VERSION,
     exported_at: exportedAt,
     currency: CURRENCY,
     bundle_sha256: bundleSha256,
     target_profile: validatedProfile,
     items: validatedItems,
-  });
+  };
+  if (clientState !== undefined && clientState !== null) {
+    payload.client_state = clientState;
+  }
+
+  return validateBundleStructure(payload);
 }
 
 /**

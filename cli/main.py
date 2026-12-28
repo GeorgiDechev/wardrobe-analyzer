@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import sqlite3
 import sys
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
@@ -127,6 +128,8 @@ def _run_live_ingest(
     duplicate_items = 0
     ok_items = 0
     needs_review_items = 0
+    inbox_file_by_sha256: dict[str, Path] = {}
+    newly_inserted_ids: set[str] = set()
 
     for src_path in supported_files:
         try:
@@ -134,6 +137,8 @@ def _run_live_ingest(
         except OSError as exc:
             logger.error("Failed reading inbox file for SHA-256: path=%s error=%s", src_path, exc)
             continue
+
+        inbox_file_by_sha256.setdefault(digest, src_path)
 
         if digest in existing_hashes:
             duplicate_items += 1
@@ -177,6 +182,7 @@ def _run_live_ingest(
             inserted = db.insert_garment_idempotent(failed_garment)
             if inserted:
                 existing_hashes.add(digest)
+                newly_inserted_ids.add(garment_id)
                 new_items += 1
                 needs_review_items += 1
             else:
@@ -204,6 +210,7 @@ def _run_live_ingest(
         inserted = db.insert_garment_idempotent(garment)
         if inserted:
             existing_hashes.add(digest)
+            newly_inserted_ids.add(garment.id)
             new_items += 1
             if garment.review_state == "ok":
                 ok_items += 1
@@ -216,23 +223,48 @@ def _run_live_ingest(
     if retry_needs_review:
         pending_items = db.list_garments(review_state="needs_review")
         for item in pending_items:
+            if item.id in newly_inserted_ids:
+                continue
+            new_image_rel_path: str | None = None
             if not item.image_rel_path:
-                logger.warning(
-                    "Cannot retry garment without normalized WebP: id=%s reason=%s",
-                    item.id,
-                    item.review_reason,
-                )
-                continue
-            webp_path = media_webp_dir / Path(item.image_rel_path).name
-            if not webp_path.is_file():
-                logger.warning(
-                    "Cannot retry garment; WebP file missing: id=%s expected=%s",
-                    item.id,
-                    webp_path,
-                )
-                continue
+                src_for_retry = inbox_file_by_sha256.get(item.file_sha256)
+                if src_for_retry is None:
+                    logger.warning(
+                        "Cannot retry garment without normalized WebP: id=%s reason=%s",
+                        item.id,
+                        item.review_reason,
+                    )
+                    continue
+                try:
+                    processed = process_image_to_webp(
+                        src_for_retry,
+                        media_webp_dir,
+                        max_side_px=config.image_max_side_px,
+                        quality=config.image_webp_quality,
+                        file_sha256=item.file_sha256,
+                    )
+                except ImageProcessingError as exc:
+                    logger.error(
+                        "Retry image conversion failed (still needs_review): id=%s path=%s err=%s",
+                        item.id,
+                        src_for_retry,
+                        exc,
+                    )
+                    continue
+                webp_bytes = processed.webp_bytes
+                new_image_rel_path = processed.image_rel_path
+            else:
+                webp_path = media_webp_dir / Path(item.image_rel_path).name
+                if not webp_path.is_file():
+                    logger.warning(
+                        "Cannot retry garment; WebP file missing: id=%s expected=%s",
+                        item.id,
+                        webp_path,
+                    )
+                    continue
+                webp_bytes = webp_path.read_bytes()
 
-            tag_result = tagger.tag_image(webp_path.read_bytes(), context_id=item.id)
+            tag_result = tagger.tag_image(webp_bytes, context_id=item.id)
             db.update_vision_classification(
                 garment_id=item.id,
                 category=tag_result.category,
@@ -243,6 +275,7 @@ def _run_live_ingest(
                 review_reason=tag_result.review_reason,
                 ai_confidence=tag_result.ai_confidence,
                 notes=tag_result.notes,
+                image_rel_path=new_image_rel_path,
             )
             retried_items += 1
 
@@ -336,13 +369,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--backup",
         type=Path,
         required=True,
-        help="Path to phone backup JSON file.",
+        help="Path to phone Master backup (.zip or .json) file.",
     )
     merge_parser.add_argument(
         "--data-dir",
         type=Path,
         default=None,
         help="Optional override for data root directory (default: data).",
+    )
+    merge_parser.add_argument(
+        "--target-profile",
+        type=Path,
+        default=None,
+        help="Optional override for target_profile.json path.",
     )
 
     stats_parser = subparsers.add_parser(
@@ -440,14 +479,31 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "merge-backup":
+            target_profile_path = (
+                args.target_profile.resolve()
+                if args.target_profile is not None
+                else config.target_profile_path
+            )
             db = WardrobeDB(db_path)
-            summary = merge_phone_backup(db=db, backup_path=args.backup.resolve())
+            summary = merge_phone_backup(
+                db=db,
+                backup_path=args.backup.resolve(),
+                target_profile_path=target_profile_path,
+                media_webp_dir=media_webp_dir,
+            )
             print(
                 json.dumps(
                     {
                         "backup_path": str(summary.backup_path),
                         "bundle_sha256": summary.bundle_sha256,
+                        "imported_media_count": summary.imported_media_count,
                         "inserted_count": summary.inserted_count,
+                        "target_profile_path": (
+                            str(summary.target_profile_path)
+                            if summary.target_profile_path is not None
+                            else None
+                        ),
+                        "target_profile_updated": summary.target_profile_updated,
                         "total_count": summary.total_count,
                         "updated_count": summary.updated_count,
                     },
@@ -463,7 +519,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(report, indent=2, sort_keys=True))
             return 0
 
-    except (ConfigError, VisionProviderError, BundleError) as exc:
+    except (ConfigError, VisionProviderError, BundleError, sqlite3.Error, OSError) as exc:
         logger.error("Command '%s' failed: %s", args.command, exc)
         return 1
 

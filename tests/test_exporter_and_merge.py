@@ -3,21 +3,24 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import zipfile
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from cli.db import WardrobeDB
 from cli.exporter import (
     BundleChecksumError,
+    BundleError,
     compute_bundle_sha256,
     export_wardrobe_bundle,
     load_target_profile,
     merge_phone_backup,
 )
 from cli.main import main as cli_main
-from cli.schemas import Garment, utc_now_iso
+from cli.schemas import MAX_PRICE_EUR, ClientState, Garment, utc_now_iso
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_TARGET_PROFILE = REPO_ROOT / "config" / "target_profile.json"
@@ -276,3 +279,242 @@ def test_merge_phone_master_overwrites_existing_and_inserts_new_items(tmp_path: 
     assert inserted_phone.category == "shoes"
     assert inserted_phone.purchase_price_eur == pytest.approx(135.0)
     assert inserted_phone.notes == "added on phone PWA"
+
+
+def test_export_cleans_stale_webp_files_from_media_out_dir(tmp_path: Path) -> None:
+    """export_wardrobe_bundle must remove stale .webp files no longer in the current export."""
+    db = WardrobeDB(tmp_path / "wardrobe.db")
+    db.init_schema()
+    media_dir = tmp_path / "media_webp"
+    garment = _seed_garment(db, media_dir, sha_char="1")
+
+    out_dir = tmp_path / "exports"
+    stale_file = out_dir / "media_webp" / "deadbeefdeadbeef.webp"
+    stale_file.parent.mkdir(parents=True, exist_ok=True)
+    stale_file.write_bytes(b"RIFF\x00\x00\x00\x00WEBPSTALE")
+
+    summary = export_wardrobe_bundle(
+        db=db,
+        target_profile_path=DEFAULT_TARGET_PROFILE,
+        media_webp_dir=media_dir,
+        out_dir=out_dir,
+    )
+    assert summary.copied_media_count == 1
+    assert (out_dir / "media_webp" / f"{garment.id}.webp").is_file()
+    assert not stale_file.exists()
+
+
+def test_merge_zip_persists_target_profile_client_state_and_phone_webp(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """merge-backup on .zip updates target_profile, app_meta client_state, and missing WebP."""
+    data_dir = tmp_path / "data"
+    db = WardrobeDB(data_dir / "wardrobe.db")
+    db.init_schema()
+    media_dir = data_dir / "media_webp"
+    existing = _seed_garment(db, media_dir, sha_char="a")
+    profile_copy = tmp_path / "target_profile.json"
+    profile_copy.write_bytes(DEFAULT_TARGET_PROFILE.read_bytes())
+
+    export_summary = export_wardrobe_bundle(
+        db=db,
+        target_profile_path=profile_copy,
+        media_webp_dir=media_dir,
+        out_dir=data_dir / "exports",
+    )
+
+    bundle_data = json.loads(export_summary.bundle_path.read_text(encoding="utf-8"))
+    bundle_data["target_profile"]["targets"][0]["min_qty"] = 9
+    bundle_data["target_profile"]["targets"][0]["est_unit_price_eur"] = 28.0
+
+    new_sha = "8" * 64
+    new_id = new_sha[:16]
+    phone_webp_bytes = b"RIFF\x18\x00\x00\x00WEBPVP8 \x0c\x00\x00\x00PHONE_CAMERA"
+    bundle_data["items"].append(
+        {
+            "id": new_id,
+            "file_sha256": new_sha,
+            "image_rel_path": f"custom_dir/{new_id}.webp",
+            "category": "outerwear",
+            "season": "winter",
+            "color_primary": "black",
+            "style": "smart_casual",
+            "status": "active",
+            "review_state": "ok",
+            "review_reason": None,
+            "ai_confidence": None,
+            "notes": "Заснета на телефон",
+            "purchase_price_eur": 180.0,
+            "purchase_date": "2026-12-28",
+            "wear_count": 1,
+            "last_worn_at": "2026-12-28T10:00:00Z",
+            "created_at": "2026-12-28T10:00:00Z",
+            "updated_at": "2026-12-28T10:00:00Z",
+        }
+    )
+    client_state = {
+        "laundry_state": {
+            "items": {
+                existing.id: {
+                    "wears_since_wash": 1,
+                    "in_laundry": True,
+                    "marked_at": "2026-12-28T10:00:00Z",
+                }
+            }
+        },
+        "saved_outfits": [
+            {
+                "id": "outfit_1",
+                "name": "Зимна визия",
+                "occasion": "office",
+                "garment_ids": [existing.id, new_id],
+                "signature": f"{new_id}|{existing.id}",
+                "created_at": "2026-12-28T10:00:00Z",
+            }
+        ],
+        "savings_budget_state": {"annual_budget_eur": 900.0, "saved_events": []},
+        "active_packing_list": {"options": {"days": 3, "climate": "cold", "trip_type": "city"}},
+    }
+    bundle_data["client_state"] = client_state
+    bundle_data["bundle_sha256"] = compute_bundle_sha256(
+        bundle_data["target_profile"],
+        bundle_data["items"],
+    )
+
+    backup_zip = tmp_path / "wardrobe_master_backup_20261228.zip"
+    with zipfile.ZipFile(backup_zip, mode="w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr(
+            "wardrobe_bundle.json",
+            json.dumps(bundle_data, sort_keys=True, indent=2, ensure_ascii=False),
+        )
+        zf.writestr(f"media_webp/{new_id}.webp", phone_webp_bytes)
+
+    exit_code = cli_main(
+        [
+            "merge-backup",
+            "--backup",
+            str(backup_zip),
+            "--data-dir",
+            str(data_dir),
+            "--target-profile",
+            str(profile_copy),
+        ]
+    )
+    assert exit_code == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["target_profile_updated"] is True
+    assert Path(report["target_profile_path"]) == profile_copy.resolve()
+    assert report["imported_media_count"] == 1
+    assert report["updated_count"] == 1
+    assert report["inserted_count"] == 1
+
+    # Verify target_profile.json was atomically updated
+    saved_profile = load_target_profile(profile_copy)
+    assert saved_profile.targets[0].min_qty == 9
+    assert saved_profile.targets[0].est_unit_price_eur == pytest.approx(28.0)
+
+    # Verify phone WebP copied and image_rel_path normalized
+    assert (media_dir / f"{new_id}.webp").read_bytes() == phone_webp_bytes
+    merged_new = db.get_by_id(new_id)
+    assert merged_new is not None
+    assert merged_new.image_rel_path == f"media_webp/{new_id}.webp"
+
+    # Verify client_state persisted in app_meta and re-exported
+    assert db.get_app_meta("client_state") == client_state
+    batch2 = export_wardrobe_bundle(
+        db=db,
+        target_profile_path=profile_copy,
+        media_webp_dir=media_dir,
+        out_dir=tmp_path / "exports_batch2",
+    )
+    batch2_json = json.loads(batch2.bundle_path.read_text(encoding="utf-8"))
+    assert batch2_json["client_state"] == client_state
+
+
+def test_merge_zip_rejects_zip_slip_and_bad_webp_fail_closed(tmp_path: Path) -> None:
+    """ZIP backups with zip-slip paths or invalid WebP signatures must fail closed."""
+    db = WardrobeDB(tmp_path / "wardrobe.db")
+    db.init_schema()
+    profile = load_target_profile(DEFAULT_TARGET_PROFILE).model_dump(mode="json")
+    gid = "5" * 16
+    items = [
+        {
+            "id": gid,
+            "file_sha256": "5" * 64,
+            "image_rel_path": f"media_webp/{gid}.webp",
+            "category": "tshirt",
+            "season": "all_season",
+            "color_primary": "white",
+            "style": "casual",
+            "status": "active",
+            "review_state": "ok",
+            "review_reason": None,
+            "ai_confidence": 0.9,
+            "notes": "",
+            "purchase_price_eur": 20.0,
+            "purchase_date": None,
+            "wear_count": 0,
+            "last_worn_at": None,
+            "created_at": "2026-12-28T10:00:00Z",
+            "updated_at": "2026-12-28T10:00:00Z",
+        }
+    ]
+    bundle = {
+        "schema_version": "1.0",
+        "exported_at": "2026-12-28T10:00:00Z",
+        "currency": "EUR",
+        "bundle_sha256": compute_bundle_sha256(profile, items),
+        "target_profile": profile,
+        "items": items,
+    }
+
+    slip_zip = tmp_path / "slip.zip"
+    with zipfile.ZipFile(slip_zip, mode="w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("wardrobe_bundle.json", json.dumps(bundle))
+        zf.writestr("../escape.webp", b"RIFF\x00\x00\x00\x00WEBP")
+
+    with pytest.raises(BundleError, match="Zip-slip"):
+        merge_phone_backup(db=db, backup_path=slip_zip)
+    assert db.list_garments() == []
+
+    bad_webp_zip = tmp_path / "bad_webp.zip"
+    with zipfile.ZipFile(bad_webp_zip, mode="w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("wardrobe_bundle.json", json.dumps(bundle))
+        zf.writestr(f"media_webp/{gid}.webp", b"NOT_A_REAL_WEBP_HEADER")
+
+    with pytest.raises(BundleError, match="RIFF/WEBP"):
+        merge_phone_backup(db=db, backup_path=bad_webp_zip)
+    assert db.list_garments() == []
+
+
+def test_max_price_cap_and_client_state_unknown_keys_fail_closed() -> None:
+    """Garment price > MAX_PRICE_EUR and unknown client_state keys must be rejected."""
+    with pytest.raises(ValidationError):
+        Garment(
+            id="1" * 16,
+            file_sha256="1" * 64,
+            image_rel_path="media_webp/" + ("1" * 16) + ".webp",
+            category="outerwear",
+            season="winter",
+            color_primary="black",
+            style="casual",
+            purchase_price_eur=MAX_PRICE_EUR + 1.0,
+            created_at="2026-12-28T10:00:00Z",
+            updated_at="2026-12-28T10:00:00Z",
+        )
+
+    with pytest.raises(ValidationError):
+        ClientState.model_validate({"unknown_key": {"a": 1}})
+
+
+def test_cli_catches_sqlite_error_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """cli.main must catch sqlite3.Error fail-closed and return exit code 1."""
+    def _boom(self: WardrobeDB) -> dict[str, object]:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(WardrobeDB, "get_stats", _boom)
+    assert cli_main(["stats", "--data-dir", str(tmp_path)]) == 1

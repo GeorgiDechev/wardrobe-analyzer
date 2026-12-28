@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import math
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -39,6 +40,28 @@ VALID_SEASONS: tuple[str, ...] = ("summer", "winter", "transitional", "all_seaso
 VALID_STYLES: tuple[str, ...] = ("casual", "smart_casual", "sport", "home")
 VALID_STATUSES: tuple[str, ...] = ("active", "declutter", "repair", "archive")
 VALID_REVIEW_STATES: tuple[str, ...] = ("ok", "needs_review")
+MAX_PRICE_EUR: float = 1_000_000.0
+
+
+def _assert_finite_json_value(value: Any, path: str = "client_state") -> None:
+    """Recursively reject NaN and Infinity floats in JSON-compatible client_state payloads."""
+    if isinstance(value, bool) or value is None or isinstance(value, (str, int)):
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{path} must not contain non-finite float value: {value!r}")
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ValueError(f"{path} contains non-string key: {key!r}")
+            _assert_finite_json_value(item, f"{path}.{key}")
+        return
+    if isinstance(value, list):
+        for idx, item in enumerate(value):
+            _assert_finite_json_value(item, f"{path}[{idx}]")
+        return
+    raise ValueError(f"{path} contains unsupported JSON value type: {type(value).__name__}")
 
 
 def utc_now_iso() -> str:
@@ -83,10 +106,15 @@ class Garment(BaseModel):
     status: Status = "active"
     review_state: ReviewState = "ok"
     review_reason: str | None = None
-    ai_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    ai_confidence: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     notes: str = ""
     # v2 Cost-Per-Wear & Rotation fields (nullable / default-initialized)
-    purchase_price_eur: float | None = Field(default=None, ge=0.0)
+    purchase_price_eur: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=MAX_PRICE_EUR,
+        allow_inf_nan=False,
+    )
     purchase_date: str | None = None
     wear_count: int = Field(default=0, ge=0)
     last_worn_at: str | None = None
@@ -113,7 +141,7 @@ class TargetProfileEntry(BaseModel):
     min_qty: int = Field(ge=0)
     ideal_qty: int = Field(ge=0)
     max_qty: int = Field(ge=0)
-    est_unit_price_eur: float = Field(ge=0.0)
+    est_unit_price_eur: float = Field(ge=0.0, le=MAX_PRICE_EUR, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def _validate_quantity_bounds(self) -> TargetProfileEntry:
@@ -137,6 +165,29 @@ class TargetProfile(BaseModel):
     targets: list[TargetProfileEntry] = Field(min_length=1)
 
 
+class ClientState(BaseModel):
+    """Validated v2 PWA client state persisted across Master backups and multi-batch sync."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    laundry_state: dict[str, Any] | None = None
+    saved_outfits: list[dict[str, Any]] | None = None
+    savings_budget_state: dict[str, Any] | None = None
+    active_packing_list: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def _validate_finite_values(self) -> ClientState:
+        """Ensure client_state contains zero NaN or Infinity values."""
+        for field_name in (
+            "laundry_state",
+            "saved_outfits",
+            "savings_budget_state",
+            "active_packing_list",
+        ):
+            _assert_finite_json_value(getattr(self, field_name), f"client_state.{field_name}")
+        return self
+
+
 class WardrobeBundle(BaseModel):
     """Portable bundle exchanged between Layer A CLI and the phone PWA (Master)."""
 
@@ -148,3 +199,4 @@ class WardrobeBundle(BaseModel):
     bundle_sha256: str = Field(min_length=64, max_length=64)
     target_profile: TargetProfile
     items: list[Garment]
+    client_state: ClientState | None = None

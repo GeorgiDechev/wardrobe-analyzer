@@ -34,21 +34,83 @@ from cli.schemas import (
 
 logger = logging.getLogger(__name__)
 
+CANONICAL_VISION_COLORS: tuple[str, ...] = (
+    "black",
+    "white",
+    "grey",
+    "navy",
+    "beige",
+    "brown",
+    "denim",
+    "olive",
+    "green",
+    "blue",
+    "burgundy",
+    "red",
+    "yellow",
+    "orange",
+    "purple",
+    "pink",
+)
+
 DEFAULT_VISION_PROMPT = (
-    "Analyze the single clothing item or pair of shoes in this photo and return ONLY a JSON object "
-    "(no markdown fences, no extra text) with these exact keys:\n"
+    "Analyze ONLY the main clothing item or pair of shoes. Ignore background, bed, floor, wall, "
+    "and hanger. Return ONLY a JSON object with these exact keys:\n"
     f"- category: one of {list(VALID_CATEGORIES)}\n"
     f"- season: one of {list(VALID_SEASONS)}\n"
-    "- color_primary: concise lowercase primary color (e.g. 'navy', 'black', 'white', 'olive')\n"
+    f"- color_primary: one of {list(CANONICAL_VISION_COLORS)}\n"
     f"- style: one of {list(VALID_STYLES)}\n"
-    "- ai_confidence: float between 0.0 and 1.0 representing classification confidence\n"
+    "- ai_confidence: float between 0.0 and 1.0\n"
     "- notes: short optional observation (empty string if none)\n"
+    "Rules:\n"
+    "- Sport tops -> category='activewear'; sweatpants/joggers/leggings -> "
+    "category='jeans_pants' with style='sport'; gym shorts -> category='shorts' with "
+    "style='sport'.\n"
+    "- Capsule season: for tshirt, shirt_polo, jeans_pants, and activewear prefer 'all_season' "
+    "unless clearly thick winter or purely summer.\n"
 )
 
 _CODE_FENCE_RE = re.compile(
-    r"^\s*```(?:json)?\s*\r?\n(?P<body>.*?)\r?\n```\s*$",
+    r"```(?:json)?\s*\r?\n?(?P<body>.*?)\r?\n?```",
     re.DOTALL | re.IGNORECASE,
 )
+
+
+def _normalize_model_tag(model_name: str) -> str:
+    """Normalize an Ollama/OpenAI model tag for exact or ':latest' suffix matching."""
+    normalized = model_name.strip().lower()
+    if normalized.endswith(":latest"):
+        return normalized[: -len(":latest")]
+    return normalized
+
+
+def _extract_first_balanced_json_object(text: str) -> str | None:
+    """Extract the first complete balanced {...} JSON object from text, respecting strings."""
+    start = text.find("{")
+    if start == -1:
+        return None
+    depth = 0
+    in_string = False
+    escape = False
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : idx + 1]
+    return None
 
 
 class VisionProviderError(RuntimeError):
@@ -97,16 +159,18 @@ def _fallback_needs_review(reason: str) -> VisionTagResult:
 
 
 def strip_markdown_code_fences(raw_text: str) -> str:
-    """Remove optional surrounding markdown ```json ... ``` fences from model output."""
+    """Extract JSON from optional markdown fences or preamble around a balanced {...} object."""
     stripped = raw_text.strip()
-    match = _CODE_FENCE_RE.match(stripped)
-    if match:
-        return match.group("body").strip()
-    if stripped.startswith("```") and stripped.endswith("```"):
-        lines = stripped.splitlines()
+    match = _CODE_FENCE_RE.search(stripped)
+    candidate = match.group("body").strip() if match else stripped
+    if candidate.startswith("```") and candidate.endswith("```"):
+        lines = candidate.splitlines()
         if len(lines) >= 2:
-            return "\n".join(lines[1:-1]).strip()
-    return stripped
+            candidate = "\n".join(lines[1:-1]).strip()
+    if candidate.startswith("{") and candidate.endswith("}"):
+        return candidate
+    extracted = _extract_first_balanced_json_object(candidate)
+    return extracted if extracted is not None else candidate
 
 
 class LocalOpenAICompatProvider:
@@ -140,7 +204,7 @@ class LocalOpenAICompatProvider:
         return httpx.Client(timeout=self.timeout_seconds, transport=self._transport)
 
     def healthcheck(self) -> None:
-        """Verify local Vision server reachability via GET /models."""
+        """Verify local Vision server reachability and confirm self.model is installed."""
         url = f"{self.base_url}/models"
         try:
             with self._client() as client:
@@ -151,6 +215,35 @@ class LocalOpenAICompatProvider:
                 f"Local vision healthcheck failed at {url}: {exc}"
             ) from exc
 
+        try:
+            body = response.json()
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise VisionProviderError(
+                f"Local vision /models returned invalid JSON at {url}: {exc}"
+            ) from exc
+
+        if not isinstance(body, dict) or not isinstance(body.get("data"), list):
+            raise VisionProviderError(
+                f"Local vision /models returned unexpected payload structure at {url}."
+            )
+
+        available_models: list[str] = [
+            str(entry["id"]).strip()
+            for entry in body["data"]
+            if isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"].strip()
+        ]
+        target_exact = self.model.strip().lower()
+        target_normalized = _normalize_model_tag(self.model)
+        is_installed = any(
+            candidate.lower() == target_exact
+            or _normalize_model_tag(candidate) == target_normalized
+            for candidate in available_models
+        )
+        if not is_installed:
+            raise VisionProviderError(
+                f"Model '{self.model}' is not installed in Ollama. Run: ollama pull {self.model}"
+            )
+
     def classify_image(self, webp_bytes: bytes, prompt: str) -> str:
         """Send a base64 WebP image to POST /chat/completions on the local endpoint."""
         url = f"{self.base_url}/chat/completions"
@@ -158,6 +251,8 @@ class LocalOpenAICompatProvider:
         payload: dict[str, Any] = {
             "model": self.model,
             "temperature": 0.0,
+            "max_tokens": 256,
+            "response_format": {"type": "json_object"},
             "messages": [
                 {
                     "role": "user",
