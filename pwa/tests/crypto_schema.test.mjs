@@ -22,10 +22,13 @@ import {
   SchemaValidationError,
   cloneDefaultTargetProfile,
   createPhoneGarment,
+  formatLocalIsoDate,
+  isValidIsoDateOnly,
   validateClientState,
   validateGarment,
   validateTargetProfileEntry,
 } from "../js/schema.js";
+import { sortInventoryGarments } from "../js/ui/inventory_view.js";
 
 function sampleGarment(overrides = {}) {
   const sha = "a".repeat(64);
@@ -310,5 +313,66 @@ test("checkUnsyncedLocalChanges handles demo mode, clean state, modified items, 
   assert.deepEqual(
     checkUnsyncedLocalChanges([g1, g2], [g1], null, false),
     { hasUnsynced: true, modifiedCount: 2, localOnlyCount: 1 },
+  );
+});
+
+test("isValidIsoDateOnly and validateGarment enforce strict calendar dates including leap years", () => {
+  assert.equal(isValidIsoDateOnly("2026-12-28"), true);
+  assert.equal(isValidIsoDateOnly("2024-02-29"), true);
+  assert.equal(isValidIsoDateOnly("2026-02-29"), false);
+  assert.equal(isValidIsoDateOnly("2026-04-31"), false);
+  assert.equal(isValidIsoDateOnly("2026-13-01"), false);
+  assert.equal(isValidIsoDateOnly("not-a-date"), false);
+  assert.equal(isValidIsoDateOnly("2026-12-28T10:00:00Z"), false);
+  assert.equal(isValidIsoDateOnly(""), false);
+
+  assert.throws(
+    () => validateGarment(sampleGarment({ purchase_date: "2026-02-29" })),
+    SchemaValidationError,
+  );
+  assert.equal(validateGarment(sampleGarment({ purchase_date: "2024-02-29" })).purchase_date, "2024-02-29");
+  assert.equal(validateGarment(sampleGarment({ purchase_date: "" })).purchase_date, null);
+  assert.equal(formatLocalIsoDate("2026-05-10"), "2026-05-10");
+  assert.match(formatLocalIsoDate(new Date("2026-12-28T12:00:00Z")), /^\d{4}-\d{2}-\d{2}$/);
+  assert.throws(() => formatLocalIsoDate("bad-timestamp"), SchemaValidationError);
+});
+
+test("sortInventoryGarments sorts deterministically by recent, cpw_desc, and wears_asc", () => {
+  const gCheap = sampleGarment({
+    id: "aaaaaaaaaaaaaaaa",
+    updated_at: "2026-12-01T10:00:00Z",
+    purchase_price_eur: 20,
+    wear_count: 10, // CPW 2.00
+    last_worn_at: "2026-12-10T10:00:00Z",
+  });
+  const gExpensive = sampleGarment({
+    id: "bbbbbbbbbbbbbbbb",
+    file_sha256: "b".repeat(64),
+    updated_at: "2026-12-15T10:00:00Z",
+    purchase_price_eur: 100,
+    wear_count: 2, // CPW 50.00
+    last_worn_at: "2026-12-05T10:00:00Z",
+  });
+  const gUnpriced = sampleGarment({
+    id: "cccccccccccccccc",
+    file_sha256: "c".repeat(64),
+    updated_at: "2026-12-20T10:00:00Z",
+    purchase_price_eur: null,
+    wear_count: 0,
+    last_worn_at: null,
+  });
+
+  const list = [gCheap, gExpensive, gUnpriced];
+  assert.deepEqual(
+    sortInventoryGarments(list, "recent").map((g) => g.id),
+    [gUnpriced.id, gExpensive.id, gCheap.id],
+  );
+  assert.deepEqual(
+    sortInventoryGarments(list, "cpw_desc").map((g) => g.id),
+    [gExpensive.id, gCheap.id, gUnpriced.id],
+  );
+  assert.deepEqual(
+    sortInventoryGarments(list, "wears_asc").map((g) => g.id),
+    [gUnpriced.id, gExpensive.id, gCheap.id],
   );
 });

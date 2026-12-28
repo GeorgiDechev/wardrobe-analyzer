@@ -238,7 +238,6 @@ export function calculateWardrobeEconomics(
   let pricedActiveCount = 0;
   let totalActiveCapitalRaw = 0;
   let totalWearsActive = 0;
-  let pricedWornCapitalRaw = 0;
   let pricedWornWearsTotal = 0;
 
   const pricedEntries = [];
@@ -254,7 +253,6 @@ export function calculateWardrobeEconomics(
       totalActiveCapitalRaw += priceEur;
 
       if (wearCount > 0) {
-        pricedWornCapitalRaw += priceEur;
         pricedWornWearsTotal += wearCount;
       }
 
@@ -272,7 +270,7 @@ export function calculateWardrobeEconomics(
   const unpricedActiveCount = activeCount - pricedActiveCount;
   const totalActiveCapitalEur = round2(totalActiveCapitalRaw);
   const avgCpwEur =
-    pricedWornWearsTotal > 0 ? round2(pricedWornCapitalRaw / pricedWornWearsTotal) : null;
+    pricedWornWearsTotal > 0 ? round2(totalActiveCapitalEur / pricedWornWearsTotal) : null;
 
   const dustItems = detectDustItems(activeGarments, nowIso, thresholdDays);
   const frozenCapitalEur = round2(

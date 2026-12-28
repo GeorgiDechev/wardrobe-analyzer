@@ -15,6 +15,7 @@ import {
   SchemaValidationError,
   VALID_CATEGORIES,
   VALID_SEASONS,
+  formatLocalIsoDate,
   utcNowIso,
 } from "./schema.js";
 
@@ -293,9 +294,11 @@ export function deleteAvoidedPurchase(state, eventId) {
  *   `purchase_date` starts with `${year}-`.
  * - `saved_eur`: sum of `price_eur` for all `saved_events` whose `timestamp` starts with `${year}-`.
  */
-export function calculateYearFinancialSummary(garments, savingsState, nowIso = utcNowIso()) {
-  const timestamp = resolveNowIso(nowIso);
-  const year = extractYearFromIso(timestamp);
+export function calculateYearFinancialSummary(garments, savingsState, nowIso = null) {
+  const year =
+    nowIso === undefined || nowIso === null
+      ? extractYearFromIso(formatLocalIsoDate())
+      : extractYearFromIso(resolveNowIso(nowIso));
   const yearPrefix = `${year}-`;
 
   const safeGarments = Array.isArray(garments) ? garments : [];

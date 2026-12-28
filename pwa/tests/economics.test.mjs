@@ -318,8 +318,8 @@ test("calculateWardrobeEconomics computes exact EUR sums, avg_cpw_eur, frozen ca
   assert.equal(econ.total_active_capital_eur, 550);
   // Active wears: 10 + 6 + 1 + 0 + 0 + 10 + 8 + 5 + 4 = 44
   assert.equal(econ.total_wears_active, 44);
-  // Priced AND worn active capital: 20 + 60 + 100 + 30 + 40 + 50 = 300; wears: 10 + 6 + 1 + 10 + 8 + 5 = 40 -> 300 / 40 = 7.50
-  assert.equal(econ.avg_cpw_eur, 7.5);
+  // Portfolio CPW: total_active_capital_eur / pricedWornWearsTotal = 550 / 40 = 13.75
+  assert.equal(econ.avg_cpw_eur, 13.75);
   // Dust items: g5 (150) + g4 (100) = 250.00
   assert.equal(econ.dust_items.length, 2);
   assert.equal(econ.frozen_capital_eur, 250);
@@ -370,4 +370,20 @@ test("calculateWardrobeEconomics returns avg_cpw_eur === null when no active pri
   assert.deepEqual(econ.best_value_items, []);
   assert.equal(econ.worst_value_items.length, 1);
   assert.equal(econ.worst_value_items[0].garment.id, "u1");
+});
+
+test("calculateWardrobeEconomics portfolio avg_cpw_eur always improves when wearing an unworn expensive garment", () => {
+  const cheapWorn = makeGarment({ id: "c1", _shaChar: "1", purchase_price_eur: 20, wear_count: 10 });
+  const expensiveUnworn = makeGarment({ id: "e1", _shaChar: "2", purchase_price_eur: 200, wear_count: 0 });
+
+  const before = calculateWardrobeEconomics([cheapWorn, expensiveUnworn], "2026-12-27T12:00:00Z", 180);
+  const after = calculateWardrobeEconomics(
+    [cheapWorn, logWear(expensiveUnworn, "2026-12-27T12:00:00Z")],
+    "2026-12-27T12:00:00Z",
+    180,
+  );
+  // Before: 220 / 10 = 22.00; After: 220 / 11 = 20.00
+  assert.equal(before.avg_cpw_eur, 22);
+  assert.equal(after.avg_cpw_eur, 20);
+  assert.ok(after.avg_cpw_eur < before.avg_cpw_eur);
 });

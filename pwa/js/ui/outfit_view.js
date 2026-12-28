@@ -81,6 +81,8 @@ export function renderLaundryBannerHtml(laundryState, garments) {
  */
 export function openLaundryModal({ garments, laundryState, dbApi, modalRoot, actions }) {
   const activeUrls = new Set();
+  const modalAbort = new AbortController();
+  const { signal } = modalAbort;
   let closed = false;
   let mutatedInModal = false;
 
@@ -91,11 +93,19 @@ export function openLaundryModal({ garments, laundryState, dbApi, modalRoot, act
     activeUrls.clear();
   };
 
-  const closeModal = ({ skipReload = false } = {}) => {
+  const closeModal = ({ skipReload = false, fromPopstate = false } = {}) => {
+    if (closed) {
+      return;
+    }
     closed = true;
+    modalAbort.abort();
     revokeAll();
+    document.body.classList.remove("modal-open");
     modalRoot.classList.add("hidden");
     modalRoot.innerHTML = "";
+    if (actions && typeof actions.unregisterModalOverlay === "function") {
+      actions.unregisterModalOverlay(closeModal, { fromPopstate });
+    }
     if (mutatedInModal && !skipReload) {
       mutatedInModal = false;
       actions.reloadData();
@@ -171,51 +181,61 @@ export function openLaundryModal({ garments, laundryState, dbApi, modalRoot, act
       </div>
     `;
 
-    modalRoot.querySelector("[data-modal-close]").addEventListener("click", closeModal);
+    modalRoot
+      .querySelector("[data-modal-close]")
+      .addEventListener("click", () => closeModal(), { signal });
 
     const washAllBtn = modalRoot.querySelector("[data-laundry-wash-all]");
     if (washAllBtn) {
-      washAllBtn.addEventListener("click", async () => {
-        try {
-          currentLaundry = washAllLaundry(currentLaundry);
-          await dbApi.setMeta(LAUNDRY_META_KEY, currentLaundry);
-          closeModal({ skipReload: true });
-          await actions.reloadData({
-            toast: "Пералнята е пусната — всички дрехи в коша са чисти!",
-            toastType: "success",
-          });
-        } catch (err) {
-          actions.showToast(`Грешка при изчистване на коша: ${err.message}`, "error");
-        }
-      });
+      washAllBtn.addEventListener(
+        "click",
+        async () => {
+          try {
+            currentLaundry = washAllLaundry(currentLaundry);
+            await dbApi.setMeta(LAUNDRY_META_KEY, currentLaundry);
+            closeModal({ skipReload: true });
+            await actions.reloadData({
+              toast: "Пералнята е пусната — всички дрехи в коша са чисти!",
+              toastType: "success",
+            });
+          } catch (err) {
+            actions.showToast(`Грешка при изчистване на коша: ${err.message}`, "error");
+          }
+        },
+        { signal },
+      );
     }
 
     modalRoot.querySelectorAll("[data-laundry-wash-one]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const garmentId = btn.getAttribute("data-laundry-wash-one");
-        if (!garmentId) return;
-        try {
-          currentLaundry = washSelectedItems(currentLaundry, [garmentId]);
-          await dbApi.setMeta(LAUNDRY_META_KEY, currentLaundry);
-          mutatedInModal = true;
-          if (actions && typeof actions.syncDataInBackground === "function") {
-            await actions.syncDataInBackground();
+      btn.addEventListener(
+        "click",
+        async () => {
+          const garmentId = btn.getAttribute("data-laundry-wash-one");
+          if (!garmentId) return;
+          try {
+            currentLaundry = washSelectedItems(currentLaundry, [garmentId]);
+            await dbApi.setMeta(LAUNDRY_META_KEY, currentLaundry);
+            mutatedInModal = true;
+            if (actions && typeof actions.syncDataInBackground === "function") {
+              await actions.syncDataInBackground();
+            }
+            const remaining = getLaundryIds(currentLaundry, activeGarments).size;
+            if (remaining === 0) {
+              closeModal({ skipReload: true });
+              await actions.reloadData({
+                toast: "Дрехата е изпрана — кошът е празен.",
+                toastType: "success",
+              });
+            } else {
+              renderModalBody();
+              actions.showToast("Дрехата е отбелязана като изпрана.", "success");
+            }
+          } catch (err) {
+            actions.showToast(`Грешка при актуализация на коша: ${err.message}`, "error");
           }
-          const remaining = getLaundryIds(currentLaundry, activeGarments).size;
-          if (remaining === 0) {
-            closeModal({ skipReload: true });
-            await actions.reloadData({
-              toast: "Дрехата е изпрана — кошът е празен.",
-              toastType: "success",
-            });
-          } else {
-            renderModalBody();
-            actions.showToast("Дрехата е отбелязана като изпрана.", "success");
-          }
-        } catch (err) {
-          actions.showToast(`Грешка при актуализация на коша: ${err.message}`, "error");
-        }
-      });
+        },
+        { signal },
+      );
     });
 
     // Hydrate WebP thumbnails inside the modal
@@ -241,16 +261,24 @@ export function openLaundryModal({ garments, laundryState, dbApi, modalRoot, act
     });
   };
 
+  document.body.classList.add("modal-open");
   modalRoot.classList.remove("hidden");
   renderModalBody();
+  if (actions && typeof actions.registerModalOverlay === "function") {
+    actions.registerModalOverlay(closeModal);
+  }
 
-  const onBackdropClick = (event) => {
-    if (event.target === modalRoot) {
-      modalRoot.removeEventListener("click", onBackdropClick);
-      closeModal();
-    }
-  };
-  modalRoot.addEventListener("click", onBackdropClick);
+  modalRoot.addEventListener(
+    "click",
+    (event) => {
+      if (event.target === modalRoot) {
+        closeModal();
+      }
+    },
+    { signal },
+  );
+
+  return closeModal;
 }
 
 function normalizeSavedOutfitsList(rawList) {
@@ -285,6 +313,7 @@ export function renderOutfitView(
 ) {
   const activeObjectUrls = new Set();
   let disposed = false;
+  let activeModalClose = null;
 
   const revokeAllUrls = () => {
     for (const url of activeObjectUrls) {
@@ -295,6 +324,11 @@ export function renderOutfitView(
 
   const cleanup = () => {
     disposed = true;
+    if (typeof activeModalClose === "function") {
+      const closeFn = activeModalClose;
+      activeModalClose = null;
+      closeFn({ skipReload: true, fromPopstate: true });
+    }
     revokeAllUrls();
   };
 
@@ -440,7 +474,7 @@ export function renderOutfitView(
             )} • ${escapeHtml(extraAnchorGarment.color_primary)} (${
               isGarmentInLaundry(normLaundry, extraAnchorGarment.id)
                 ? "в коша"
-                : STATUS_LABELS[extraAnchorGarment.status] || extraAnchorGarment.status
+                : escapeHtml(STATUS_LABELS[extraAnchorGarment.status] || extraAnchorGarment.status)
             })</option>`,
           ]
         : []),
@@ -956,7 +990,7 @@ export function renderOutfitView(
     const laundryBtn = container.querySelector('[data-action="open-laundry-modal"]');
     if (laundryBtn) {
       laundryBtn.addEventListener("click", () => {
-        openLaundryModal({
+        activeModalClose = openLaundryModal({
           garments,
           laundryState: normLaundry,
           dbApi,

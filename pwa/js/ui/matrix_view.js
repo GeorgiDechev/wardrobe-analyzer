@@ -22,7 +22,7 @@ import {
   normalizeSavingsBudgetState,
   setAnnualBudget,
 } from "../savings_budget.js";
-import { CATEGORY_LABELS, SEASON_LABELS, utcNowIso, validateGarment } from "../schema.js";
+import { CATEGORY_LABELS, SEASON_LABELS, formatLocalIsoDate, utcNowIso, validateGarment } from "../schema.js";
 
 function escapeHtml(value) {
   return String(value)
@@ -205,7 +205,7 @@ function renderHealthScoreCardHtml(health) {
 
 function renderAnnualBudgetCardHtml(summary) {
   const safeSummary = summary || {
-    year: utcNowIso().slice(0, 4),
+    year: formatLocalIsoDate().slice(0, 4),
     spent_eur: 0,
     saved_eur: 0,
     avoided_count: 0,
@@ -375,7 +375,7 @@ function renderEconomicsSubView(
     savingsBudget || createEmptySavingsBudgetState(),
   );
   const resolvedYearSummary =
-    yearSummary || calculateYearFinancialSummary(garments || [], resolvedSavings, utcNowIso());
+    yearSummary || calculateYearFinancialSummary(garments || [], resolvedSavings);
 
   const coveragePct =
     safeEcon.active_count > 0
