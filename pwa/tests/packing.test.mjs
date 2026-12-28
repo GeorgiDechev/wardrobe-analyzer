@@ -284,3 +284,34 @@ test("Laundry integration excludes dirty active garments and populates excluded_
   assertNoDuplicateIds(includedCapsule);
   assert.deepEqual(includedCapsule.excluded_laundry, []);
 });
+
+test("Warm climate with include_rain_layer: true and days >= 5 accepts all_season outerwear and mid-layer", () => {
+  const wardrobe = [
+    makeGarment("sh_sum", "shorts", "summer", "beige", "casual"),
+    makeGarment("sh_sum2", "shorts", "summer", "navy", "casual"),
+    makeGarment("jp_all", "jeans_pants", "all_season", "navy", "casual"),
+    makeGarment("ts_1", "tshirt", "summer", "white", "casual"),
+    makeGarment("ts_2", "tshirt", "all_season", "grey", "casual"),
+    makeGarment("ts_3", "tshirt", "all_season", "navy", "casual"),
+    makeGarment("ts_4", "tshirt", "summer", "olive", "casual"),
+    makeGarment("sp_1", "shirt_polo", "all_season", "white", "casual"),
+    makeGarment("sp_2", "shirt_polo", "all_season", "blue", "casual"),
+    makeGarment("sw_all", "sweater_hoodie", "all_season", "grey", "casual"),
+    makeGarment("ow_all", "outerwear", "all_season", "navy", "casual"),
+    makeGarment("shoe_1", "shoes", "summer", "white", "casual"),
+    makeGarment("shoe_2", "shoes", "all_season", "grey", "casual"),
+  ];
+
+  const capsule = generateCarryOnCapsule(
+    { days: 5, climate: "warm", trip_type: "city", include_rain_layer: true },
+    wardrobe,
+  );
+  assertNoDuplicateIds(capsule);
+  const pickedMid = capsule.items.find((e) => e.garment.category === "sweater_hoodie");
+  const pickedOuter = capsule.items.find((e) => e.garment.category === "outerwear");
+  assert.ok(pickedMid, "Expected all_season sweater_hoodie to be selected");
+  assert.equal(pickedMid.garment.id, "sw_all");
+  assert.ok(pickedOuter, "Expected all_season outerwear to be selected");
+  assert.equal(pickedOuter.garment.id, "ow_all");
+  assert.equal(capsule.missing_slots.length, 0);
+});

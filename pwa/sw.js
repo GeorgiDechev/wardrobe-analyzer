@@ -8,7 +8,7 @@
  *   - Fail-closed block (403) for any external/cross-origin network requests.
  */
 
-const CACHE_NAME = "wardrobe-analyzer-v8";
+const CACHE_NAME = "wardrobe-analyzer-v9";
 
 const PRECACHE_ASSETS = [
   "./",
@@ -96,7 +96,7 @@ self.addEventListener("fetch", (event) => {
   }
 
   event.respondWith(
-    caches.match(request).then(async (cachedResponse) => {
+    caches.match(request, { ignoreSearch: true }).then(async (cachedResponse) => {
       if (cachedResponse) {
         return cachedResponse;
       }
@@ -109,7 +109,7 @@ self.addEventListener("fetch", (event) => {
         return networkResponse;
       } catch (err) {
         if (request.mode === "navigate") {
-          const fallbackShell = await caches.match("./index.html");
+          const fallbackShell = await caches.match("./index.html", { ignoreSearch: true });
           if (fallbackShell) {
             return fallbackShell;
           }

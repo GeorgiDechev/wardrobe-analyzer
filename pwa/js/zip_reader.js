@@ -26,6 +26,9 @@ const MAX_EOCD_COMMENT_LENGTH = 65535;
 const CENTRAL_DIR_HEADER_SIZE = 46;
 const LOCAL_FILE_HEADER_SIZE = 30;
 
+export const MAX_ZIP_FILE_BYTES = 250 * 1024 * 1024;
+export const MAX_TOTAL_UNCOMPRESSED_BYTES = 250 * 1024 * 1024;
+
 export class ZipReadError extends Error {
   constructor(message, cause) {
     super(message);
@@ -152,18 +155,34 @@ function findEocdOffset(bytes, view) {
   );
 }
 
-async function inflateRawBytes(compressedBytes, entryPath) {
+async function inflateRawBytes(
+  compressedBytes,
+  expectedUncompressedSize,
+  maxAllowedBytes,
+  entryPath = "",
+) {
   if (typeof globalThis.DecompressionStream !== "function") {
     throw new ZipReadError(
       `Cannot decompress DEFLATE entry "${entryPath}": DecompressionStream is unavailable in this runtime.`,
     );
   }
-  try {
-    const stream = new globalThis.DecompressionStream("deflate-raw");
-    const writer = stream.writable.getWriter();
-    const writePromise = writer.write(compressedBytes).then(() => writer.close());
+  const hardLimit = Math.min(expectedUncompressedSize, maxAllowedBytes);
+  const stream = new globalThis.DecompressionStream("deflate-raw");
+  const writer = stream.writable.getWriter();
+  const reader = stream.readable.getReader();
 
-    const reader = stream.readable.getReader();
+  let aborted = false;
+  const writePromise = writer
+    .write(compressedBytes)
+    .then(() => writer.close())
+    .catch((err) => {
+      if (!aborted) {
+        throw err;
+      }
+      return null;
+    });
+
+  try {
     const chunks = [];
     let totalLength = 0;
     while (true) {
@@ -172,8 +191,25 @@ async function inflateRawBytes(compressedBytes, entryPath) {
         break;
       }
       const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
-      chunks.push(chunk);
       totalLength += chunk.byteLength;
+      if (totalLength > hardLimit) {
+        aborted = true;
+        await reader.cancel("ZIP decompression limit exceeded").catch((cancelErr) => {
+          console.warn(`Failed to cancel DEFLATE reader for "${entryPath}":`, cancelErr);
+        });
+        await writer.abort("ZIP decompression limit exceeded").catch((abortErr) => {
+          console.warn(`Failed to abort DEFLATE writer for "${entryPath}":`, abortErr);
+        });
+        if (totalLength > maxAllowedBytes) {
+          throw new ZipReadError(
+            `ZIP bomb protection: entry "${entryPath}" exceeded maximum allowed uncompressed limit (${maxAllowedBytes} bytes).`,
+          );
+        }
+        throw new ZipReadError(
+          `ZIP bomb protection: entry "${entryPath}" decompressed past declared size (${expectedUncompressedSize} bytes).`,
+        );
+      }
+      chunks.push(chunk);
     }
     await writePromise;
 
@@ -185,6 +221,9 @@ async function inflateRawBytes(compressedBytes, entryPath) {
     }
     return output;
   } catch (err) {
+    if (err instanceof ZipReadError) {
+      throw err;
+    }
     throw new ZipReadError(
       `DEFLATE decompression failed for "${entryPath}": ${err.message}`,
       err,
@@ -196,8 +235,32 @@ async function inflateRawBytes(compressedBytes, entryPath) {
  * Parse and fail-closed verify all entries in a standard ZIP archive.
  * Returns a Map<string, { name, bytes, crc32, size, compressionMethod, isDirectory }>.
  */
-export async function parseZipArchive(arrayBuffer) {
+export async function parseZipArchive(arrayBuffer, options = {}) {
+  const maxZipBytes =
+    Number.isFinite(options.maxZipBytes) && options.maxZipBytes > 0
+      ? options.maxZipBytes
+      : MAX_ZIP_FILE_BYTES;
+  const maxTotalUncompressedBytes =
+    Number.isFinite(options.maxTotalUncompressedBytes) && options.maxTotalUncompressedBytes > 0
+      ? options.maxTotalUncompressedBytes
+      : MAX_TOTAL_UNCOMPRESSED_BYTES;
+
+  if (
+    arrayBuffer &&
+    typeof arrayBuffer.byteLength === "number" &&
+    arrayBuffer.byteLength > maxZipBytes
+  ) {
+    throw new ZipReadError(
+      `ZIP файлът надвишава максималния допустим размер (${arrayBuffer.byteLength} > ${maxZipBytes} bytes).`,
+    );
+  }
+
   const bytes = toUint8Array(arrayBuffer);
+  if (bytes.byteLength > maxZipBytes) {
+    throw new ZipReadError(
+      `ZIP файлът надвишава максималния допустим размер (${bytes.byteLength} > ${maxZipBytes} bytes).`,
+    );
+  }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
@@ -209,11 +272,20 @@ export async function parseZipArchive(arrayBuffer) {
   const cdSize = view.getUint32(eocdOffset + 12, true);
   const cdOffset = view.getUint32(eocdOffset + 16, true);
 
+  if (
+    diskNumber === 0xffff ||
+    cdStartDisk === 0xffff ||
+    entriesOnDisk === 0xffff ||
+    totalEntries === 0xffff ||
+    cdSize === 0xffffffff ||
+    cdOffset === 0xffffffff
+  ) {
+    throw new ZipReadError(
+      "ZIP64 архивите не се поддържат (открита е ZIP64 sentinel стойност в EOCD).",
+    );
+  }
   if (diskNumber !== 0 || cdStartDisk !== 0 || entriesOnDisk !== totalEntries) {
     throw new ZipReadError("Multi-disk ZIP archives are not supported.");
-  }
-  if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
-    throw new ZipReadError("ZIP64 archives are not supported.");
   }
   if (cdOffset + cdSize > eocdOffset) {
     throw new ZipReadError(
@@ -225,6 +297,7 @@ export async function parseZipArchive(arrayBuffer) {
   const cdRecords = [];
   const seenNames = new Set();
   let offset = cdOffset;
+  let declaredTotalUncompressed = 0;
 
   for (let i = 0; i < totalEntries; i += 1) {
     if (offset + CENTRAL_DIR_HEADER_SIZE > cdEnd) {
@@ -249,6 +322,25 @@ export async function parseZipArchive(arrayBuffer) {
 
     if ((generalPurposeFlag & 0x01) !== 0) {
       throw new ZipReadError("Encrypted ZIP entries are not supported.");
+    }
+    if (
+      compressedSize === 0xffffffff ||
+      uncompressedSize === 0xffffffff ||
+      localHeaderOffset === 0xffffffff
+    ) {
+      throw new ZipReadError(
+        "ZIP64 архивите не се поддържат (открита е ZIP64 sentinel стойност в Central Directory).",
+      );
+    }
+
+    declaredTotalUncompressed += uncompressedSize;
+    if (
+      uncompressedSize > maxTotalUncompressedBytes ||
+      declaredTotalUncompressed > maxTotalUncompressedBytes
+    ) {
+      throw new ZipReadError(
+        `ZIP bomb protection: declared uncompressed size exceeds limit (${maxTotalUncompressedBytes} bytes).`,
+      );
     }
 
     const nameStart = offset + CENTRAL_DIR_HEADER_SIZE;
@@ -289,6 +381,7 @@ export async function parseZipArchive(arrayBuffer) {
   }
 
   const entries = new Map();
+  let cumulativeExtractedBytes = 0;
 
   for (const record of cdRecords) {
     const lfhOffset = record.localHeaderOffset;
@@ -312,12 +405,20 @@ export async function parseZipArchive(arrayBuffer) {
     const lfhNameLength = view.getUint16(lfhOffset + 26, true);
     const lfhExtraLength = view.getUint16(lfhOffset + 28, true);
 
+    if ((lfhFlag & 0x01) !== 0) {
+      throw new ZipReadError(`Encrypted ZIP entry "${record.entryPath}" is not supported.`);
+    }
     if (lfhMethod !== record.compressionMethod) {
       throw new ZipReadError(
         `Compression method mismatch between Local Header and Central Directory for "${record.entryPath}".`,
       );
     }
     if ((lfhFlag & 0x08) === 0) {
+      if (lfhCompressedSize === 0xffffffff || lfhUncompressedSize === 0xffffffff) {
+        throw new ZipReadError(
+          `ZIP64 архивите не се поддържат (sentinel размер в Local File Header за "${record.entryPath}").`,
+        );
+      }
       if (
         lfhCrc32 !== record.expectedCrc32 ||
         lfhCompressedSize !== record.compressedSize ||
@@ -337,6 +438,13 @@ export async function parseZipArchive(arrayBuffer) {
       );
     }
 
+    const remainingAllowedBytes = maxTotalUncompressedBytes - cumulativeExtractedBytes;
+    if (remainingAllowedBytes < 0) {
+      throw new ZipReadError(
+        `ZIP bomb protection: total uncompressed size exceeded limit (${maxTotalUncompressedBytes} bytes).`,
+      );
+    }
+
     let uncompressedBytes;
     if (record.compressionMethod === COMPRESSION_STORED) {
       if (record.compressedSize !== record.uncompressedSize) {
@@ -344,10 +452,20 @@ export async function parseZipArchive(arrayBuffer) {
           `Corrupted STORED entry "${record.entryPath}": compressed size (${record.compressedSize}) != uncompressed size (${record.uncompressedSize}).`,
         );
       }
-      uncompressedBytes = bytes.slice(dataStart, dataEnd);
+      if (record.uncompressedSize > remainingAllowedBytes) {
+        throw new ZipReadError(
+          `ZIP bomb protection: entry "${record.entryPath}" exceeded remaining uncompressed limit (${maxTotalUncompressedBytes} bytes).`,
+        );
+      }
+      uncompressedBytes = bytes.subarray(dataStart, dataEnd);
     } else if (record.compressionMethod === COMPRESSION_DEFLATE) {
       const compressedSlice = bytes.subarray(dataStart, dataEnd);
-      uncompressedBytes = await inflateRawBytes(compressedSlice, record.entryPath);
+      uncompressedBytes = await inflateRawBytes(
+        compressedSlice,
+        record.uncompressedSize,
+        remainingAllowedBytes,
+        record.entryPath,
+      );
     } else {
       throw new ZipReadError(
         `Unsupported ZIP compression method ${record.compressionMethod} for "${record.entryPath}".`,
@@ -357,6 +475,13 @@ export async function parseZipArchive(arrayBuffer) {
     if (uncompressedBytes.byteLength !== record.uncompressedSize) {
       throw new ZipReadError(
         `Uncompressed size mismatch for "${record.entryPath}": expected ${record.uncompressedSize}, got ${uncompressedBytes.byteLength}.`,
+      );
+    }
+
+    cumulativeExtractedBytes += uncompressedBytes.byteLength;
+    if (cumulativeExtractedBytes > maxTotalUncompressedBytes) {
+      throw new ZipReadError(
+        `ZIP bomb protection: cumulative uncompressed size exceeded limit (${maxTotalUncompressedBytes} bytes).`,
       );
     }
 
@@ -386,8 +511,8 @@ export async function parseZipArchive(arrayBuffer) {
  * Returns:
  *   { bundle, computedSha256, mediaEntries, missingMediaIds, orphanMediaFiles }
  */
-export async function extractPhonePackZip(arrayBuffer) {
-  const entries = await parseZipArchive(arrayBuffer);
+export async function extractPhonePackZip(arrayBuffer, options = {}) {
+  const entries = await parseZipArchive(arrayBuffer, options);
 
   const bundleEntry = entries.get("wardrobe_bundle.json");
   if (!bundleEntry || bundleEntry.isDirectory) {
@@ -402,6 +527,7 @@ export async function extractPhonePackZip(arrayBuffer) {
   } catch (err) {
     throw new ZipReadError("wardrobe_bundle.json в ZIP пакета не е валиден UTF-8 текст.", err);
   }
+  entries.delete("wardrobe_bundle.json");
 
   let rawBundle;
   try {
@@ -416,6 +542,15 @@ export async function extractPhonePackZip(arrayBuffer) {
   // 100% SHA-256 parity and strict schema validation (fail-closed).
   const { bundle, computedSha256 } = await verifyBundleIntegrity(rawBundle);
 
+  const isNodeRuntime =
+    typeof process !== "undefined" &&
+    Boolean(process && process.versions && process.versions.node);
+  const hasBlob = typeof Blob === "function";
+  const keepBytes =
+    options && typeof options.keepBytes === "boolean"
+      ? options.keepBytes
+      : isNodeRuntime || !hasBlob;
+
   const bundleItemIds = new Set(bundle.items.map((item) => item.id));
   const matchedIds = new Set();
   const mediaEntries = [];
@@ -425,6 +560,7 @@ export async function extractPhonePackZip(arrayBuffer) {
 
   for (const name of sortedNames) {
     const entry = entries.get(name);
+    entries.delete(name);
     if (!entry || entry.isDirectory) {
       continue;
     }
@@ -444,8 +580,7 @@ export async function extractPhonePackZip(arrayBuffer) {
     }
 
     const id = filename.slice(0, -5);
-    const blob =
-      typeof Blob === "function" ? new Blob([entry.bytes], { type: "image/webp" }) : null;
+    const blob = hasBlob ? new Blob([entry.bytes], { type: "image/webp" }) : null;
 
     if (bundleItemIds.has(id)) {
       matchedIds.add(id);
@@ -453,7 +588,7 @@ export async function extractPhonePackZip(arrayBuffer) {
         id,
         filename,
         blob,
-        bytes: entry.bytes,
+        bytes: hasBlob && !keepBytes ? null : entry.bytes,
         byteLength: entry.bytes.byteLength,
       });
     } else {

@@ -16,9 +16,9 @@ import {
   VALID_SEASONS,
   VALID_STYLES,
   createPhoneGarment,
+  formatLocalIsoDate,
+  isValidIsoDateOnly,
 } from "../schema.js";
-
-const DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 
 function escapeHtml(value) {
   return String(value)
@@ -45,8 +45,8 @@ export function renderCaptureView(container, { prefill, dbApi, actions }) {
     style: prefill && prefill.style ? prefill.style : "",
     notes: "",
     purchase_price_eur: hasPrefillPrice ? String(prefill.purchase_price_eur) : "",
-    purchase_date: "",
-    economicsOpen: Boolean(hasPrefillPrice),
+    purchase_date: prefill ? formatLocalIsoDate() : "",
+    economicsOpen: Boolean(hasPrefillPrice || prefill),
   };
 
   let previewObjectUrl = null;
@@ -352,6 +352,20 @@ export function renderCaptureView(container, { prefill, dbApi, actions }) {
     if (priceInput) {
       priceInput.addEventListener("input", (event) => {
         draft.purchase_price_eur = event.target.value;
+        const numericPrice = Number(draft.purchase_price_eur.trim());
+        if (
+          draft.purchase_price_eur.trim() !== "" &&
+          Number.isFinite(numericPrice) &&
+          numericPrice > 0 &&
+          draft.purchase_date.trim() === ""
+        ) {
+          const todayLocal = formatLocalIsoDate();
+          draft.purchase_date = todayLocal;
+          const dateInputEl = container.querySelector("#capture-purchase-date-input");
+          if (dateInputEl) {
+            dateInputEl.value = todayLocal;
+          }
+        }
       });
     }
 
@@ -400,14 +414,13 @@ export function renderCaptureView(container, { prefill, dbApi, actions }) {
           let purchaseDate = null;
           if (draft.purchase_date.trim() !== "") {
             const trimmedDate = draft.purchase_date.trim();
-            if (
-              !DATE_ONLY_REGEX.test(trimmedDate) ||
-              !Number.isFinite(Date.parse(`${trimmedDate}T00:00:00Z`))
-            ) {
+            if (!isValidIsoDateOnly(trimmedDate)) {
               paint("Датата на покупка трябва да е валидна (YYYY-MM-DD).");
               return;
             }
             purchaseDate = trimmedDate;
+          } else if (parsedPrice !== null && parsedPrice > 0) {
+            purchaseDate = formatLocalIsoDate();
           }
 
           const garment = createPhoneGarment({

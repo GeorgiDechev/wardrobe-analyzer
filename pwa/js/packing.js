@@ -303,7 +303,7 @@ function buildSlotPlan(config) {
         ? ["winter", "transitional", "all_season"]
         : climate === "mild"
           ? ["transitional", "winter", "all_season"]
-          : ["transitional"];
+          : ["transitional", "all_season"];
     slots.push({
       slot_label: "Среден слой (пуловер / суичър)",
       role: "mid",
@@ -323,7 +323,7 @@ function buildSlotPlan(config) {
         ? ["winter", "transitional", "all_season"]
         : climate === "mild"
           ? ["transitional", "winter", "all_season"]
-          : ["transitional"];
+          : ["transitional", "all_season"];
     slots.push({
       slot_label: climate === "warm" ? "Слой за дъжд / вятър" : "Връхна дреха (яке / палто)",
       role: "outerwear",

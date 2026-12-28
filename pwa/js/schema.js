@@ -262,6 +262,12 @@ const BUNDLE_ALLOWED_KEYS = new Set([
 ]);
 
 const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/;
+const ISO_DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+const LOCAL_ISO_DATE_FORMATTER = new Intl.DateTimeFormat("sv-SE", {
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
 
 /**
  * Error thrown when any Garment, TargetProfile, or WardrobeBundle fails strict validation.
@@ -271,6 +277,47 @@ export class SchemaValidationError extends Error {
     super(message);
     this.name = "SchemaValidationError";
   }
+}
+
+/**
+ * Strictly validate a calendar date string in YYYY-MM-DD format (fail-closed).
+ * Rejects non-existent calendar dates such as "2026-02-29" or "2026-04-31".
+ */
+export function isValidIsoDateOnly(str) {
+  if (typeof str !== "string" || !ISO_DATE_ONLY_REGEX.test(str)) {
+    return false;
+  }
+  const parsed = new Date(`${str}T00:00:00Z`);
+  if (Number.isNaN(parsed.getTime())) {
+    return false;
+  }
+  return parsed.toISOString().slice(0, 10) === str;
+}
+
+/**
+ * Format a Date or ISO-8601 timestamp as YYYY-MM-DD in the local timezone (e.g. Europe/Sofia).
+ */
+export function formatLocalIsoDate(dateOrIso = new Date()) {
+  if (dateOrIso instanceof Date) {
+    if (Number.isNaN(dateOrIso.getTime())) {
+      throw new SchemaValidationError("Invalid Date instance passed to formatLocalIsoDate.");
+    }
+    return LOCAL_ISO_DATE_FORMATTER.format(dateOrIso);
+  }
+  if (typeof dateOrIso === "string") {
+    const trimmed = dateOrIso.trim();
+    if (isValidIsoDateOnly(trimmed)) {
+      return trimmed;
+    }
+    const parsed = new Date(trimmed);
+    if (Number.isNaN(parsed.getTime())) {
+      throw new SchemaValidationError(
+        `Invalid ISO date/timestamp passed to formatLocalIsoDate: "${dateOrIso}".`,
+      );
+    }
+    return LOCAL_ISO_DATE_FORMATTER.format(parsed);
+  }
+  throw new SchemaValidationError("formatLocalIsoDate expects a Date or ISO string.");
 }
 
 /**
@@ -502,7 +549,13 @@ export function validateGarment(raw, contextLabel = "Garment") {
       { min: 0.0, max: MAX_PRICE_EUR },
     );
   }
-  const purchaseDate = assertNullableString(raw.purchase_date, `${contextLabel}.purchase_date`);
+  const rawPurchaseDate = assertNullableString(raw.purchase_date, `${contextLabel}.purchase_date`);
+  const purchaseDate = rawPurchaseDate === "" ? null : rawPurchaseDate;
+  if (purchaseDate !== null && !isValidIsoDateOnly(purchaseDate)) {
+    throw new SchemaValidationError(
+      `${contextLabel}.purchase_date must be a valid YYYY-MM-DD calendar date, got "${purchaseDate}".`,
+    );
+  }
   const wearCount =
     raw.wear_count === undefined
       ? 0

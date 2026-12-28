@@ -9,7 +9,14 @@ import {
   serializeBundleForExport,
 } from "../js/crypto.js";
 import { cloneDefaultTargetProfile, createPhoneGarment } from "../js/schema.js";
-import { ZipReadError, crc32, extractPhonePackZip, isValidWebpBytes } from "../js/zip_reader.js";
+import {
+  MAX_ZIP_FILE_BYTES,
+  ZipReadError,
+  crc32,
+  extractPhonePackZip,
+  isValidWebpBytes,
+  parseZipArchive,
+} from "../js/zip_reader.js";
 
 /**
  * Minimal pure-JS ZIP builder for deterministic Node unit tests (STORED and DEFLATE).
@@ -25,6 +32,8 @@ function buildTestZip(entries) {
     const rawData =
       entry.data instanceof Uint8Array ? entry.data : new Uint8Array(entry.data);
     const method = entry.method ?? 0;
+    const useDataDescriptor = Boolean(entry.useDataDescriptor);
+    const lfhFlag = 0x0800 | (useDataDescriptor ? 0x0008 : 0);
     const payload =
       method === 8
         ? new Uint8Array(zlib.deflateRawSync(rawData))
@@ -38,18 +47,29 @@ function buildTestZip(entries) {
     const lfhView = new DataView(lfh.buffer);
     lfhView.setUint32(0, 0x04034b50, true);
     lfhView.setUint16(4, 20, true); // version needed
-    lfhView.setUint16(6, 0x0800, true); // UTF-8 flag
+    lfhView.setUint16(6, lfhFlag, true); // UTF-8 flag (+ optional Bit 3 Data Descriptor)
     lfhView.setUint16(8, method, true);
     lfhView.setUint16(10, 0, true);
     lfhView.setUint16(12, 0, true);
-    lfhView.setUint32(14, entryCrc >>> 0, true);
-    lfhView.setUint32(18, compSize >>> 0, true);
-    lfhView.setUint32(22, uncompSize >>> 0, true);
+    lfhView.setUint32(14, useDataDescriptor ? 0 : entryCrc >>> 0, true);
+    lfhView.setUint32(18, useDataDescriptor ? 0 : compSize >>> 0, true);
+    lfhView.setUint32(22, useDataDescriptor ? 0 : uncompSize >>> 0, true);
     lfhView.setUint16(26, nameBytes.byteLength, true);
     lfhView.setUint16(28, 0, true);
     lfh.set(nameBytes, 30);
 
     localParts.push(lfh, payload);
+    let dataDescLength = 0;
+    if (useDataDescriptor) {
+      const dd = new Uint8Array(16);
+      const ddView = new DataView(dd.buffer);
+      ddView.setUint32(0, 0x08074b50, true);
+      ddView.setUint32(4, entryCrc >>> 0, true);
+      ddView.setUint32(8, compSize >>> 0, true);
+      ddView.setUint32(12, uncompSize >>> 0, true);
+      localParts.push(dd);
+      dataDescLength = dd.byteLength;
+    }
 
     // Central Directory Header (46 bytes + name)
     const cdh = new Uint8Array(46 + nameBytes.byteLength);
@@ -57,7 +77,7 @@ function buildTestZip(entries) {
     cdhView.setUint32(0, 0x02014b50, true);
     cdhView.setUint16(4, 20, true);
     cdhView.setUint16(6, 20, true);
-    cdhView.setUint16(8, 0x0800, true);
+    cdhView.setUint16(8, lfhFlag, true);
     cdhView.setUint16(10, method, true);
     cdhView.setUint16(12, 0, true);
     cdhView.setUint16(14, 0, true);
@@ -74,7 +94,7 @@ function buildTestZip(entries) {
     cdh.set(nameBytes, 46);
 
     centralParts.push(cdh);
-    offset += lfh.byteLength + payload.byteLength;
+    offset += lfh.byteLength + payload.byteLength + dataDescLength;
   }
 
   const cdOffset = offset;
@@ -388,4 +408,143 @@ test("importWebpMediaFiles fails visibly if Android-renamed files match zero gar
     (err) => err instanceof BackupError && /\.zip/i.test(err.message),
   );
   assert.equal(putCalled, false);
+});
+
+test("extractPhonePackZip supports Bit 3 Data Descriptor ZIP entries", async () => {
+  const { bundle, jsonBytes, id1, id2 } = await buildSampleSignedBundle();
+  const webp1 = makeFakeWebp("BIT3_IMG1");
+  const webp2 = makeFakeWebp("BIT3_IMG2");
+
+  const zipBuffer = buildTestZip([
+    { name: "wardrobe_bundle.json", data: jsonBytes, method: 8, useDataDescriptor: true },
+    { name: `media_webp/${id1}.webp`, data: webp1, method: 0, useDataDescriptor: true },
+    { name: `media_webp/${id2}.webp`, data: webp2, method: 8, useDataDescriptor: true },
+  ]);
+
+  const result = await extractPhonePackZip(zipBuffer);
+  assert.equal(result.computedSha256, bundle.bundle_sha256);
+  assert.equal(result.mediaEntries.length, 2);
+  assert.deepEqual(result.missingMediaIds, []);
+  const byId = new Map(result.mediaEntries.map((entry) => [entry.id, entry]));
+  assert.deepEqual(byId.get(id1).bytes, webp1);
+  assert.deepEqual(byId.get(id2).bytes, webp2);
+});
+
+test("parseZipArchive rejects ZIP64 sentinel values fail-closed", async () => {
+  const base = buildTestZip([
+    { name: "test.txt", data: new TextEncoder().encode("hello"), method: 0 },
+  ]);
+
+  // 1) EOCD totalEntries === 0xFFFF sentinel
+  const eocdEntriesSentinel = new Uint8Array(base.slice(0));
+  const eocdView1 = new DataView(eocdEntriesSentinel.buffer);
+  const eocdOff = eocdEntriesSentinel.byteLength - 22;
+  eocdView1.setUint16(eocdOff + 10, 0xffff, true);
+  await assert.rejects(
+    () => parseZipArchive(eocdEntriesSentinel.buffer),
+    (err) => err instanceof ZipReadError && /ZIP64/i.test(err.message),
+  );
+
+  // 2) EOCD cdOffset === 0xFFFFFFFF sentinel
+  const eocdOffsetSentinel = new Uint8Array(base.slice(0));
+  const eocdView2 = new DataView(eocdOffsetSentinel.buffer);
+  eocdView2.setUint32(eocdOff + 16, 0xffffffff, true);
+  await assert.rejects(
+    () => parseZipArchive(eocdOffsetSentinel.buffer),
+    (err) => err instanceof ZipReadError && /ZIP64/i.test(err.message),
+  );
+
+  // 3) Central Directory uncompressedSize === 0xFFFFFFFF sentinel
+  const cdSizeSentinel = new Uint8Array(base.slice(0));
+  const cdView = new DataView(cdSizeSentinel.buffer);
+  const cdOff = cdView.getUint32(eocdOff + 16, true);
+  cdView.setUint32(cdOff + 24, 0xffffffff, true);
+  await assert.rejects(
+    () => parseZipArchive(cdSizeSentinel.buffer),
+    (err) => err instanceof ZipReadError && /ZIP64/i.test(err.message),
+  );
+});
+
+test("ZIP bomb protection rejects oversized declared size, oversized file, and mid-stream DEFLATE expansion", async () => {
+  // 1) importPhonePackZip checks file.size <= MAX_ZIP_FILE_BYTES BEFORE calling arrayBuffer()
+  let arrayBufferCalled = false;
+  const fakeHugeFile = {
+    name: "huge.zip",
+    size: MAX_ZIP_FILE_BYTES + 1,
+    async arrayBuffer() {
+      arrayBufferCalled = true;
+      return new ArrayBuffer(0);
+    },
+  };
+  await assert.rejects(
+    () => importPhonePackZip({}, fakeHugeFile),
+    (err) => err instanceof BackupError,
+  );
+  assert.equal(arrayBufferCalled, false);
+
+  // 2) DEFLATE zip bomb: declare uncompressed size = 100 bytes, actual payload = 64 KB of zeroes
+  const realPayload = new Uint8Array(64 * 1024);
+  const deceptiveZip = buildTestZip([
+    { name: "bomb.bin", data: realPayload, method: 8, uncompSizeOverride: 100 },
+  ]);
+  await assert.rejects(
+    () => parseZipArchive(deceptiveZip),
+    (err) => err instanceof ZipReadError && /ZIP bomb/i.test(err.message),
+  );
+
+  // 3) Archive exceeding maxTotalUncompressedBytes limit
+  const moderateZip = buildTestZip([
+    { name: "big.bin", data: new Uint8Array(4096), method: 8 },
+  ]);
+  await assert.rejects(
+    () => parseZipArchive(moderateZip, { maxTotalUncompressedBytes: 1024 }),
+    (err) => err instanceof ZipReadError && /ZIP bomb/i.test(err.message),
+  );
+});
+
+test("extractPhonePackZip with keepBytes: false drops raw bytes while retaining Blob, and importPhonePackZip reports progress", async () => {
+  const { jsonBytes, id1, id2 } = await buildSampleSignedBundle();
+  const webp1 = makeFakeWebp("MEM1");
+  const webp2 = makeFakeWebp("MEM2");
+
+  const zipBuffer = buildTestZip([
+    { name: "wardrobe_bundle.json", data: jsonBytes, method: 0 },
+    { name: `media_webp/${id1}.webp`, data: webp1, method: 0 },
+    { name: `media_webp/${id2}.webp`, data: webp2, method: 0 },
+  ]);
+
+  const extracted = await extractPhonePackZip(zipBuffer, { keepBytes: false });
+  assert.equal(extracted.mediaEntries.length, 2);
+  for (const entry of extracted.mediaEntries) {
+    assert.equal(entry.bytes, null);
+    assert.ok(entry.blob instanceof Blob);
+    assert.equal(entry.blob.type, "image/webp");
+    assert.ok(entry.byteLength > 12);
+  }
+
+  const events = [];
+  const mockDb = {
+    async replaceAllFromBundle(payload) {
+      return { itemCount: payload.items.length, targetCount: payload.targetProfile.targets.length };
+    },
+    async putMediaBatch(records, opts) {
+      if (opts && typeof opts.onProgress === "function") {
+        opts.onProgress(1, records.length);
+        opts.onProgress(records.length, records.length);
+      }
+      return records.length;
+    },
+    async getMeta() {
+      return false;
+    },
+    async setMeta() {
+      return undefined;
+    },
+  };
+  await importPhonePackZip(mockDb, zipBuffer, {
+    keepBytes: false,
+    onProgress: (phase, done, total) => events.push({ phase, done, total }),
+  });
+  assert.ok(events.some((e) => e.phase === "extracting"));
+  assert.ok(events.some((e) => e.phase === "saving_media" && e.done === 2 && e.total === 2));
 });

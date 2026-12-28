@@ -16,6 +16,7 @@ import {
 
 export const DB_NAME = "wardrobe_analyzer_db";
 export const DB_VERSION = 1;
+export const MEDIA_BATCH_CHUNK_SIZE = 50;
 
 export class DatabaseError extends Error {
   constructor(message, cause) {
@@ -283,27 +284,52 @@ export async function replaceAllFromBundle({
   };
 }
 
-export async function putMediaBatch(records) {
+export async function putMediaBatch(dbOrRecords, maybeRecords, maybeOptions = {}) {
+  const hasExplicitDb = !Array.isArray(dbOrRecords) && dbOrRecords !== null && dbOrRecords !== undefined;
+  const records = hasExplicitDb ? maybeRecords : dbOrRecords;
+  const options = hasExplicitDb ? maybeOptions : maybeRecords || {};
+
   if (!Array.isArray(records) || records.length === 0) {
     return 0;
   }
-  const db = await openDatabase();
-  const tx = db.transaction(["media"], "readwrite");
-  const store = tx.objectStore("media");
+
   for (const rec of records) {
-    if (!rec.image_rel_path || !(rec.blob instanceof Blob) || rec.blob.size === 0) {
-      throw new DatabaseError(`Invalid media record for "${String(rec.image_rel_path)}".`);
+    if (!rec || !rec.image_rel_path || !(rec.blob instanceof Blob) || rec.blob.size === 0) {
+      throw new DatabaseError(`Invalid media record for "${String(rec && rec.image_rel_path)}".`);
     }
-    store.put({
-      image_rel_path: rec.image_rel_path,
-      blob: rec.blob,
-      mime_type: rec.mime_type || "image/webp",
-      size_bytes: rec.blob.size,
-      updated_at: rec.updated_at,
-    });
   }
-  await awaitTransaction(tx, `Saving ${records.length} WebP media blobs`);
-  return records.length;
+
+  const chunkSize =
+    options && Number.isInteger(options.chunkSize) && options.chunkSize > 0
+      ? options.chunkSize
+      : MEDIA_BATCH_CHUNK_SIZE;
+  const onProgress =
+    options && typeof options.onProgress === "function" ? options.onProgress : null;
+
+  const db = hasExplicitDb ? dbOrRecords : await openDatabase();
+  const total = records.length;
+  let done = 0;
+
+  for (let start = 0; start < total; start += chunkSize) {
+    const chunk = records.slice(start, start + chunkSize);
+    const tx = db.transaction(["media"], "readwrite");
+    const store = tx.objectStore("media");
+    for (const rec of chunk) {
+      store.put({
+        image_rel_path: rec.image_rel_path,
+        blob: rec.blob,
+        mime_type: rec.mime_type || "image/webp",
+        size_bytes: rec.blob.size,
+        updated_at: rec.updated_at,
+      });
+    }
+    await awaitTransaction(tx, `Saving WebP media chunk (${done + 1}..${done + chunk.length}/${total})`);
+    done += chunk.length;
+    if (onProgress) {
+      onProgress(done, total);
+    }
+  }
+  return done;
 }
 
 export async function getMediaBlob(imageRelPath) {

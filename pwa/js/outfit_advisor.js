@@ -250,12 +250,12 @@ function buildSlotSpecs(config, anchorSlotKey) {
           : ["all_season", "transitional", "winter", "summer"];
   } else if (occasion === "sport") {
     if (temp === "warm") {
-      bottomCategories = ["shorts", "activewear", "jeans_pants"];
-      bottomPreferred = ["shorts", "activewear"];
+      bottomCategories = ["shorts", "jeans_pants"];
+      bottomPreferred = ["shorts"];
       bottomSeasons = ["summer", "all_season", "transitional"];
     } else {
-      bottomCategories = ["activewear", "jeans_pants"];
-      bottomPreferred = ["activewear", "jeans_pants"];
+      bottomCategories = ["jeans_pants"];
+      bottomPreferred = ["jeans_pants"];
       bottomSeasons =
         temp === "cold"
           ? ["winter", "all_season", "transitional"]
@@ -263,12 +263,12 @@ function buildSlotSpecs(config, anchorSlotKey) {
     }
   } else if (occasion === "home") {
     if (temp === "warm") {
-      bottomCategories = ["shorts", "activewear", "jeans_pants"];
+      bottomCategories = ["shorts", "jeans_pants"];
       bottomPreferred = ["shorts"];
       bottomSeasons = ["summer", "all_season", "transitional"];
     } else {
-      bottomCategories = ["jeans_pants", "activewear"];
-      bottomPreferred = ["jeans_pants", "activewear"];
+      bottomCategories = ["jeans_pants"];
+      bottomPreferred = ["jeans_pants"];
       bottomSeasons =
         temp === "cold"
           ? ["winter", "all_season", "transitional"]
@@ -309,7 +309,9 @@ function buildSlotSpecs(config, anchorSlotKey) {
     const midSeasons =
       temp === "cold"
         ? ["winter", "transitional", "all_season"]
-        : ["transitional", "winter", "all_season"];
+        : temp === "warm" && rainWind === true
+          ? ["all_season", "transitional", "summer"]
+          : ["transitional", "all_season", "winter"];
     specs.push({
       slot_key: "mid_layer",
       slot_label: SLOT_LABELS.mid_layer,
@@ -329,7 +331,9 @@ function buildSlotSpecs(config, anchorSlotKey) {
     const outerSeasons =
       temp === "cold"
         ? ["winter", "transitional", "all_season"]
-        : ["transitional", "winter", "all_season"];
+        : temp === "warm" && rainWind === true
+          ? ["all_season", "transitional", "summer"]
+          : ["transitional", "all_season", "winter"];
     specs.push({
       slot_key: "outerwear",
       slot_label: SLOT_LABELS.outerwear,
@@ -404,7 +408,7 @@ function getGarmentRotationDelta(garment, nowMs) {
     Number.isInteger(garment.wear_count) && garment.wear_count >= 0 ? garment.wear_count : 0;
   const daysSince = getGarmentDaysSinceWorn(garment, nowMs);
 
-  if (daysSince !== null && daysSince <= 7) {
+  if (daysSince !== null && daysSince < 7) {
     return { delta: -20, recent: true, freshBonus: false };
   }
   if (wearCount === 0 || daysSince === null || daysSince > 30) {
@@ -499,6 +503,39 @@ function preRankSlotCandidates(candidates, slotSpec, config, anchorGarment, cap)
     }
     return compareLex(a.garment.id, b.garment.id);
   });
+
+  if (cap >= 6 && !anchorGarment && scored.length > cap) {
+    const topSlice = scored.slice(0, cap);
+    const accentCountInTop = topSlice.filter(
+      (entry) => getColorGroup(entry.garment.color_primary) === "accent",
+    ).length;
+    const allAccents = scored.filter(
+      (entry) => getColorGroup(entry.garment.color_primary) === "accent",
+    );
+    const requiredAccents = Math.min(2, allAccents.length);
+    if (accentCountInTop < requiredAccents) {
+      const selected = [...topSlice];
+      const selectedIds = new Set(selected.map((entry) => entry.garment.id));
+      const missingAccents = allAccents.filter((entry) => !selectedIds.has(entry.garment.id));
+      let needed = requiredAccents - accentCountInTop;
+      for (let idx = selected.length - 1; idx >= 0 && needed > 0; idx -= 1) {
+        if (getColorGroup(selected[idx].garment.color_primary) !== "accent") {
+          const replacement = missingAccents.shift();
+          if (!replacement) break;
+          selected[idx] = replacement;
+          selectedIds.add(replacement.garment.id);
+          needed -= 1;
+        }
+      }
+      selected.sort((a, b) => {
+        if (b.preScore !== a.preScore) {
+          return b.preScore - a.preScore;
+        }
+        return compareLex(a.garment.id, b.garment.id);
+      });
+      return selected.map((entry) => entry.garment);
+    }
+  }
 
   return scored.slice(0, cap).map((entry) => entry.garment);
 }
@@ -768,11 +805,17 @@ export function recommendOutfits(options, garments, laundryState = null) {
 
     // Fallback: if strict season filter returned 0 for a required slot, allow any season of allowed categories
     if (matches.length === 0 && spec.required) {
-      matches = eligibleGarments.filter(
+      const fallbackMatches = eligibleGarments.filter(
         (g) =>
           (!anchorGarment || g.id !== anchorGarment.id) &&
           spec.categories.includes(g.category),
       );
+      if (fallbackMatches.length > 0) {
+        matches = fallbackMatches;
+        warnings.push(
+          `Сезонен компромис за слот „${spec.slot_label}“: липсва активна дреха за подходящия сезон, използвана е налична от друг сезон.`,
+        );
+      }
     }
 
     if (matches.length === 0) {

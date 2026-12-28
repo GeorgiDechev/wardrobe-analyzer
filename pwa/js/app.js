@@ -39,6 +39,7 @@ const DEFAULT_FILTERS = Object.freeze({
   color: "all",
   reviewOnly: false,
   search: "",
+  sortBy: "recent",
 });
 
 const state = {
@@ -80,6 +81,33 @@ const state = {
 
 let activeViewCleanup = null;
 let toastTimer = null;
+let activeModalOverlayClose = null;
+let tabBeforeReview = "inventory";
+let suppressNextPopstateCount = 0;
+
+function hasActiveOverlayHistoryEntry() {
+  return Boolean(window.history && window.history.state && window.history.state.wardrobeOverlay);
+}
+
+function pushOverlayHistoryState() {
+  if (!window.history || typeof window.history.pushState !== "function") {
+    return;
+  }
+  if (hasActiveOverlayHistoryEntry()) {
+    return;
+  }
+  window.history.pushState({ wardrobeOverlay: true }, "");
+}
+
+function popOverlayHistoryStateIfNeeded() {
+  if (!window.history || typeof window.history.back !== "function") {
+    return;
+  }
+  if (hasActiveOverlayHistoryEntry()) {
+    suppressNextPopstateCount += 1;
+    window.history.back();
+  }
+}
 
 const viewRoot = document.getElementById("view-root");
 const modalRoot = document.getElementById("modal-root");
@@ -170,10 +198,18 @@ function updateHeaderSummary() {
 function updateDemoBanner() {
   if (!demoBannerEl) return;
   demoBannerEl.classList.toggle("hidden", !state.demoModeActive);
+  document.body.classList.toggle("demo-mode-on", state.demoModeActive);
 }
 
 function openDemoConfirmModal(safetyReason) {
   if (!modalRoot) return;
+  if (typeof activeModalOverlayClose === "function") {
+    activeModalOverlayClose({ fromPopstate: true });
+  }
+  const modalAbort = new AbortController();
+  const { signal } = modalAbort;
+  let modalClosed = false;
+
   modalRoot.innerHTML = "";
   const sheet = document.createElement("div");
   sheet.className = "modal-sheet";
@@ -210,39 +246,63 @@ function openDemoConfirmModal(safetyReason) {
   cancelBtn.className = "btn btn-full";
   cancelBtn.textContent = "Отказ";
 
-  const closeModal = () => {
+  const closeModal = ({ fromPopstate = false } = {}) => {
+    if (modalClosed) {
+      return;
+    }
+    modalClosed = true;
+    modalAbort.abort();
+    document.body.classList.remove("modal-open");
     modalRoot.classList.add("hidden");
     modalRoot.innerHTML = "";
+    actions.unregisterModalOverlay(closeModal, { fromPopstate });
   };
 
-  closeBtn.addEventListener("click", closeModal);
-  cancelBtn.addEventListener("click", closeModal);
+  closeBtn.addEventListener("click", () => closeModal(), { signal });
+  cancelBtn.addEventListener("click", () => closeModal(), { signal });
+  modalRoot.addEventListener(
+    "click",
+    (event) => {
+      if (event.target === modalRoot) {
+        closeModal();
+      }
+    },
+    { signal },
+  );
 
-  backupBtn.addEventListener("click", async () => {
-    try {
-      const result = await exportMasterBackupZip(dbApi);
-      triggerBlobDownload(result.filename, result.blob);
-      showToast(`Свален Master Backup: ${result.filename}`, "success");
-    } catch (err) {
-      showToast(`Грешка при бекъп: ${err.message}`, "error");
-    }
-  });
+  backupBtn.addEventListener(
+    "click",
+    async () => {
+      try {
+        const result = await exportMasterBackupZip(dbApi);
+        triggerBlobDownload(result.filename, result.blob);
+        showToast(`Свален Master Backup: ${result.filename}`, "success");
+      } catch (err) {
+        showToast(`Грешка при бекъп: ${err.message}`, "error");
+      }
+    },
+    { signal },
+  );
 
-  confirmBtn.addEventListener("click", async () => {
-    confirmBtn.disabled = true;
-    try {
-      const summary = await loadDemoMode(dbApi, { force: true });
-      closeModal();
-      await reloadData({
-        toast: `Зареден Демо гардероб (${summary.garmentCount} дрехи).`,
-        toastType: "success",
-        switchToTab: "matrix",
-      });
-    } catch (err) {
-      confirmBtn.disabled = false;
-      showToast(`Грешка при зареждане на Демо режим: ${err.message}`, "error");
-    }
-  });
+  confirmBtn.addEventListener(
+    "click",
+    async () => {
+      confirmBtn.disabled = true;
+      try {
+        const summary = await loadDemoMode(dbApi, { force: true });
+        closeModal();
+        await reloadData({
+          toast: `Зареден Демо гардероб (${summary.garmentCount} дрехи).`,
+          toastType: "success",
+          switchToTab: "matrix",
+        });
+      } catch (err) {
+        confirmBtn.disabled = false;
+        showToast(`Грешка при зареждане на Демо режим: ${err.message}`, "error");
+      }
+    },
+    { signal },
+  );
 
   sheet.appendChild(header);
   sheet.appendChild(warningBox);
@@ -250,7 +310,9 @@ function openDemoConfirmModal(safetyReason) {
   sheet.appendChild(confirmBtn);
   sheet.appendChild(cancelBtn);
   modalRoot.appendChild(sheet);
+  document.body.classList.add("modal-open");
   modalRoot.classList.remove("hidden");
+  actions.registerModalOverlay(closeModal);
 }
 
 function renderActiveView({ preserveFocusId = null } = {}) {
@@ -359,7 +421,7 @@ async function syncDataInBackground() {
   state.analysis = analyzeWardrobe(garments, targetProfile);
   state.economics = calculateWardrobeEconomics(garments, nowIso);
   state.healthScore = calculateWardrobeHealthScore(garments, targetProfile, state.economics, nowIso);
-  state.yearSummary = calculateYearFinancialSummary(garments, state.savingsBudget, nowIso);
+  state.yearSummary = calculateYearFinancialSummary(garments, state.savingsBudget);
   updateHeaderSummary();
   updateDemoBanner();
 }
@@ -369,10 +431,11 @@ async function reloadData({
   toastType = "info",
   toastAction = null,
   switchToTab = null,
+  stayOnCurrentTab = false,
 } = {}) {
   await syncDataInBackground();
 
-  if (switchToTab) {
+  if (switchToTab && !stayOnCurrentTab) {
     state.activeTab = switchToTab;
   }
   renderActiveView();
@@ -382,7 +445,23 @@ async function reloadData({
 }
 
 const actions = {
+  registerModalOverlay(closeFn) {
+    if (typeof closeFn !== "function") {
+      return;
+    }
+    activeModalOverlayClose = closeFn;
+    pushOverlayHistoryState();
+  },
+  unregisterModalOverlay(closeFn, { fromPopstate = false } = {}) {
+    if (activeModalOverlayClose === closeFn) {
+      activeModalOverlayClose = null;
+    }
+    if (!fromPopstate && state.activeTab !== "review") {
+      popOverlayHistoryStateIfNeeded();
+    }
+  },
   switchTab(tabName) {
+    const leavingReview = state.activeTab === "review" && tabName !== "review";
     if (tabName !== "capture") {
       state.capturePrefill = null;
     }
@@ -390,6 +469,9 @@ const actions = {
       state.dataFeedback = null;
     }
     state.activeTab = tabName;
+    if (leavingReview) {
+      popOverlayHistoryStateIfNeeded();
+    }
     renderActiveView();
     window.scrollTo({ top: 0, behavior: "instant" });
   },
@@ -490,8 +572,12 @@ const actions = {
     state.capturePrefill = null;
   },
   openReviewQueue() {
+    if (state.activeTab !== "review") {
+      tabBeforeReview = state.activeTab;
+    }
     state.capturePrefill = null;
     state.activeTab = "review";
+    pushOverlayHistoryState();
     renderActiveView();
     window.scrollTo({ top: 0, behavior: "instant" });
   },
@@ -522,6 +608,21 @@ async function registerOfflineServiceWorker() {
     }
     return;
   }
+  const hadInitialController = Boolean(navigator.serviceWorker.controller);
+  let updateToastShown = false;
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (!hadInitialController || updateToastShown) {
+      return;
+    }
+    updateToastShown = true;
+    showToast("Налична е нова версия на приложението.", "info", {
+      actionLabel: "Обнови",
+      durationMs: 12000,
+      onAction: () => {
+        window.location.reload();
+      },
+    });
+  });
   try {
     await navigator.serviceWorker.register("./sw.js", { scope: "./" });
     if (offlineBadgeEl) {
@@ -535,6 +636,26 @@ async function registerOfflineServiceWorker() {
       offlineBadgeEl.className = "pill pill-surplus";
     }
   }
+}
+
+function wirePopstateOverlayHandler() {
+  window.addEventListener("popstate", () => {
+    if (suppressNextPopstateCount > 0) {
+      suppressNextPopstateCount -= 1;
+      return;
+    }
+    if (typeof activeModalOverlayClose === "function") {
+      const closeModal = activeModalOverlayClose;
+      activeModalOverlayClose = null;
+      closeModal({ fromPopstate: true });
+      return;
+    }
+    if (state.activeTab === "review") {
+      state.activeTab = tabBeforeReview || "inventory";
+      renderActiveView();
+      window.scrollTo({ top: 0, behavior: "instant" });
+    }
+  });
 }
 
 function wireConnectivityIndicator() {
@@ -569,6 +690,7 @@ async function bootstrap() {
   }
 
   wireConnectivityIndicator();
+  wirePopstateOverlayHandler();
 
   try {
     await dbApi.openDatabase();

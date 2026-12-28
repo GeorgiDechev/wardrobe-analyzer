@@ -8,6 +8,7 @@
  */
 
 import {
+  MAX_ZIP_FILE_BYTES,
   canShareBackupFile,
   checkUnsyncedLocalChanges,
   commitExtractedPhonePackZip,
@@ -55,6 +56,8 @@ export function renderDataView(
   },
 ) {
   let feedback = initialFeedback;
+  let activeModalClose = null;
+  let isImportBusy = false;
 
   const setFeedback = (next) => {
     feedback = next;
@@ -63,11 +66,71 @@ export function renderDataView(
     }
   };
 
+  const setImportControlsDisabled = (disabled) => {
+    isImportBusy = disabled;
+    const inputSelectors = [
+      "#import-zip-pack-input",
+      "#import-bundle-input",
+      "#import-webp-files-input",
+      "#import-webp-dir-input",
+      "#restore-backup-input",
+    ];
+    for (const selector of inputSelectors) {
+      const inputEl = container.querySelector(selector);
+      if (inputEl) {
+        inputEl.disabled = disabled;
+      }
+      const labelEl = container.querySelector(`label[for="${selector.slice(1)}"]`);
+      if (labelEl) {
+        labelEl.classList.toggle("is-disabled", disabled);
+        labelEl.setAttribute("aria-disabled", disabled ? "true" : "false");
+      }
+    }
+    for (const btnId of ["#export-backup-zip-btn", "#share-backup-zip-btn", "#export-backup-btn"]) {
+      const btnEl = container.querySelector(btnId);
+      if (btnEl) {
+        btnEl.disabled = disabled;
+      }
+    }
+  };
+
+  const updateProgressBanner = (phase, done = 0, total = 0) => {
+    const progressEl = container.querySelector("#zip-import-progress");
+    if (!progressEl) {
+      return;
+    }
+    if (!phase) {
+      progressEl.classList.add("hidden");
+      progressEl.innerHTML = "";
+      return;
+    }
+    let labelText = "Разархивиране и SHA-256 проверка...";
+    let pct = 12;
+    if (phase === "saving_media") {
+      labelText = `Записване: ${done} / ${total} снимки...`;
+      pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 100;
+    }
+    progressEl.classList.remove("hidden");
+    progressEl.innerHTML = `
+      <div class="zip-progress-text">${escapeHtml(labelText)}</div>
+      <div class="progress-track" aria-hidden="true">
+        <div class="progress-fill optimal" style="width: ${pct}%"></div>
+      </div>
+    `;
+  };
+
   const openDirtyStateConfirmModal = (unsynced, onConfirmOverwrite) => {
     const targetModal = modalRoot || document.getElementById("modal-root");
     if (!targetModal) {
       return;
     }
+    if (typeof activeModalClose === "function") {
+      activeModalClose({ fromPopstate: true });
+    }
+    const modalAbort = new AbortController();
+    const { signal } = modalAbort;
+    let modalClosed = false;
+
     targetModal.innerHTML = "";
     const sheet = document.createElement("div");
     sheet.className = "modal-sheet";
@@ -114,51 +177,81 @@ export function renderDataView(
     cancelBtn.className = "btn btn-full";
     cancelBtn.textContent = "Отказ";
 
-    const closeModal = () => {
+    const closeModal = ({ fromPopstate = false } = {}) => {
+      if (modalClosed) {
+        return;
+      }
+      modalClosed = true;
+      modalAbort.abort();
+      document.body.classList.remove("modal-open");
       targetModal.classList.add("hidden");
       targetModal.innerHTML = "";
+      if (activeModalClose === closeModal) {
+        activeModalClose = null;
+      }
+      if (typeof actions.unregisterModalOverlay === "function") {
+        actions.unregisterModalOverlay(closeModal, { fromPopstate });
+      }
     };
+    activeModalClose = closeModal;
 
-    closeBtn.addEventListener("click", closeModal);
-    cancelBtn.addEventListener("click", closeModal);
+    closeBtn.addEventListener("click", () => closeModal(), { signal });
+    cancelBtn.addEventListener("click", () => closeModal(), { signal });
+    targetModal.addEventListener(
+      "click",
+      (event) => {
+        if (event.target === targetModal) {
+          closeModal();
+        }
+      },
+      { signal },
+    );
 
-    backupBtn.addEventListener("click", async () => {
-      backupBtn.disabled = true;
-      try {
-        const result = await exportMasterBackupZip(dbApi);
-        triggerBlobDownload(result.filename, result.blob);
-        closeModal();
-        const message =
-          `Свален Master Backup ${result.filename} (${result.itemCount} дрехи, ${result.mediaCount} WebP снимки). ` +
-          "Сега можеш безопасно да импортираш новия пакет от PC.";
-        setFeedback({ ok: true, text: message });
-        await actions.reloadData({
-          toast: `Свален Master Backup: ${result.filename}`,
-          toastType: "success",
-          stayOnCurrentTab: true,
-        });
-      } catch (err) {
-        backupBtn.disabled = false;
-        actions.showToast(`Грешка при Master Backup (.zip): ${err.message}`, "error");
-      }
-    });
+    backupBtn.addEventListener(
+      "click",
+      async () => {
+        backupBtn.disabled = true;
+        try {
+          const result = await exportMasterBackupZip(dbApi);
+          triggerBlobDownload(result.filename, result.blob);
+          closeModal();
+          const message =
+            `Свален Master Backup ${result.filename} (${result.itemCount} дрехи, ${result.mediaCount} WebP снимки). ` +
+            "Сега можеш безопасно да импортираш новия пакет от PC.";
+          setFeedback({ ok: true, text: message });
+          await actions.reloadData({
+            toast: `Свален Master Backup: ${result.filename}`,
+            toastType: "success",
+            stayOnCurrentTab: true,
+          });
+        } catch (err) {
+          backupBtn.disabled = false;
+          actions.showToast(`Грешка при Master Backup (.zip): ${err.message}`, "error");
+        }
+      },
+      { signal },
+    );
 
-    overwriteBtn.addEventListener("click", async () => {
-      overwriteBtn.disabled = true;
-      try {
-        await onConfirmOverwrite();
-        closeModal();
-      } catch (err) {
-        overwriteBtn.disabled = false;
-        setFeedback({
-          ok: false,
-          text: `Импортът е отхвърлен (fail-closed — базата НЕ е променена): ${err.message}`,
-        });
-        actions.showToast(`Импортът е отхвърлен: ${err.message}`, "error");
-        closeModal();
-        paint();
-      }
-    });
+    overwriteBtn.addEventListener(
+      "click",
+      async () => {
+        overwriteBtn.disabled = true;
+        try {
+          await onConfirmOverwrite();
+          closeModal();
+        } catch (err) {
+          overwriteBtn.disabled = false;
+          setFeedback({
+            ok: false,
+            text: `Импортът е отхвърлен (fail-closed — базата НЕ е променена): ${err.message}`,
+          });
+          actions.showToast(`Импортът е отхвърлен: ${err.message}`, "error");
+          closeModal();
+          paint();
+        }
+      },
+      { signal },
+    );
 
     sheet.appendChild(header);
     sheet.appendChild(warningBox);
@@ -166,7 +259,11 @@ export function renderDataView(
     sheet.appendChild(overwriteBtn);
     sheet.appendChild(cancelBtn);
     targetModal.appendChild(sheet);
+    document.body.classList.add("modal-open");
     targetModal.classList.remove("hidden");
+    if (typeof actions.registerModalOverlay === "function") {
+      actions.registerModalOverlay(closeModal);
+    }
   };
 
   const paint = () => {
@@ -234,6 +331,8 @@ export function renderDataView(
             — зарежда едновременно дрехите (с fail-closed SHA-256 проверка) и всички WebP снимки.
           </p>
         </div>
+
+        <div id="zip-import-progress" class="status-banner zip-progress-banner hidden" role="status" aria-live="polite"></div>
 
         <input
           id="import-zip-pack-input"
@@ -380,26 +479,45 @@ export function renderDataView(
       zipPackInput.addEventListener("change", async (event) => {
         const file = event.target.files && event.target.files[0];
         event.target.value = "";
-        if (!file) return;
+        if (!file || isImportBusy) return;
+        if (typeof file.size === "number" && file.size > MAX_ZIP_FILE_BYTES) {
+          const maxMb = Math.round(MAX_ZIP_FILE_BYTES / (1024 * 1024));
+          const msg = `ZIP файлът надвишава лимита от ${maxMb} MB (${(file.size / (1024 * 1024)).toFixed(1)} MB).`;
+          setFeedback({ ok: false, text: `ZIP импортът е отхвърлен (fail-closed): ${msg}` });
+          actions.showToast(`ZIP импортът е отхвърлен: ${msg}`, "error");
+          paint();
+          return;
+        }
+        const onProgress = (phase, done, total) => updateProgressBanner(phase, done, total);
+        setImportControlsDisabled(true);
+        let deferredToConfirmModal = false;
         try {
-          const extracted = await parseAndVerifyPhonePackZip(file);
+          onProgress("extracting", 0, 0);
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          const extracted = await parseAndVerifyPhonePackZip(file, { onProgress });
           const executeZipImport = async () => {
-            const summary = await commitExtractedPhonePackZip(dbApi, extracted);
-            const hasMissing = summary.missingMediaIds.length > 0;
-            const missingNote = hasMissing
-              ? ` Внимание: липсват ${summary.missingMediaIds.length} WebP снимки в ZIP пакета.`
-              : "";
-            const message = `Заредени ${summary.itemCount} дрехи и ${summary.mediaLoadedCount}/${summary.itemCount} WebP снимки (SHA-256 валиден).${missingNote}`;
-            setFeedback({
-              ok: true,
-              warn: hasMissing,
-              text: message,
-            });
-            await actions.reloadData({
-              toast: message,
-              toastType: hasMissing ? "warn" : "success",
-              stayOnCurrentTab: true,
-            });
+            setImportControlsDisabled(true);
+            try {
+              const summary = await commitExtractedPhonePackZip(dbApi, extracted, { onProgress });
+              const hasMissing = summary.missingMediaIds.length > 0;
+              const missingNote = hasMissing
+                ? ` Внимание: липсват ${summary.missingMediaIds.length} WebP снимки в ZIP пакета.`
+                : "";
+              const message = `Заредени ${summary.itemCount} дрехи и ${summary.mediaLoadedCount}/${summary.itemCount} WebP снимки (SHA-256 валиден).${missingNote}`;
+              setFeedback({
+                ok: true,
+                warn: hasMissing,
+                text: message,
+              });
+              await actions.reloadData({
+                toast: message,
+                toastType: hasMissing ? "warn" : "success",
+                stayOnCurrentTab: true,
+              });
+            } finally {
+              updateProgressBanner(null);
+              setImportControlsDisabled(false);
+            }
           };
 
           const [currentGarments, lastBackupAt, isDemoActive] = await Promise.all([
@@ -414,6 +532,9 @@ export function renderDataView(
             Boolean(isDemoActive),
           );
           if (unsynced.hasUnsynced) {
+            deferredToConfirmModal = true;
+            updateProgressBanner(null);
+            setImportControlsDisabled(false);
             openDirtyStateConfirmModal(unsynced, executeZipImport);
             return;
           }
@@ -425,6 +546,11 @@ export function renderDataView(
           });
           actions.showToast(`ZIP импортът е отхвърлен: ${err.message}`, "error");
           paint();
+        } finally {
+          if (!deferredToConfirmModal) {
+            updateProgressBanner(null);
+            setImportControlsDisabled(false);
+          }
         }
       });
     }
@@ -604,9 +730,24 @@ export function renderDataView(
       restoreInput.addEventListener("change", async (event) => {
         const file = event.target.files && event.target.files[0];
         event.target.value = "";
-        if (!file) return;
+        if (!file || isImportBusy) return;
+        if (typeof file.size === "number" && file.size > MAX_ZIP_FILE_BYTES) {
+          const maxMb = Math.round(MAX_ZIP_FILE_BYTES / (1024 * 1024));
+          const msg = `Файлът надвишава лимита от ${maxMb} MB (${(file.size / (1024 * 1024)).toFixed(1)} MB).`;
+          setFeedback({
+            ok: false,
+            text: `Възстановяването е отхвърлено (fail-closed — текущите данни НЕ са променени): ${msg}`,
+          });
+          actions.showToast(`Restore отхвърлен: ${msg}`, "error");
+          paint();
+          return;
+        }
+        const onProgress = (phase, done, total) => updateProgressBanner(phase, done, total);
+        setImportControlsDisabled(true);
         try {
-          const summary = await restoreMasterBackupFile(dbApi, file);
+          onProgress("extracting", 0, 0);
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          const summary = await restoreMasterBackupFile(dbApi, file, { onProgress });
           const mediaNote =
             summary.format === "zip" ? `, ${summary.mediaLoadedCount} WebP снимки` : "";
           setFeedback({
@@ -625,6 +766,9 @@ export function renderDataView(
           });
           actions.showToast(`Restore отхвърлен: ${err.message}`, "error");
           paint();
+        } finally {
+          updateProgressBanner(null);
+          setImportControlsDisabled(false);
         }
       });
     }
@@ -645,5 +789,9 @@ export function renderDataView(
   };
 
   paint();
-  return () => {};
+  return () => {
+    if (typeof activeModalClose === "function") {
+      activeModalClose({ fromPopstate: true });
+    }
+  };
 }

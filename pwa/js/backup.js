@@ -17,8 +17,10 @@ import { SAVED_OUTFITS_META_KEY, normalizeSavedOutfits } from "./outfit_advisor.
 import { PACKING_META_KEY, normalizePackingListState } from "./packing.js";
 import { SAVINGS_BUDGET_META_KEY, normalizeSavingsBudgetState } from "./savings_budget.js";
 import { utcNowIso } from "./schema.js";
-import { extractPhonePackZip, isValidWebpBytes } from "./zip_reader.js";
+import { MAX_ZIP_FILE_BYTES, extractPhonePackZip, isValidWebpBytes } from "./zip_reader.js";
 import { buildStoredZip } from "./zip_writer.js";
+
+export { MAX_ZIP_FILE_BYTES };
 
 export class BackupError extends Error {
   constructor(message, cause) {
@@ -228,10 +230,28 @@ export async function restoreMasterBackupText(arg1, arg2 = dbApi) {
   };
 }
 
+function assertZipFileSizeAllowed(fileOrBuffer) {
+  const byteSize =
+    fileOrBuffer && typeof fileOrBuffer.size === "number"
+      ? fileOrBuffer.size
+      : fileOrBuffer && typeof fileOrBuffer.byteLength === "number"
+        ? fileOrBuffer.byteLength
+        : null;
+  if (byteSize !== null && byteSize > MAX_ZIP_FILE_BYTES) {
+    const sizeMb = (byteSize / (1024 * 1024)).toFixed(1);
+    const maxMb = Math.round(MAX_ZIP_FILE_BYTES / (1024 * 1024));
+    throw new BackupError(
+      `ZIP файлът е твърде голям (${sizeMb} MB). Максималният допустим размер е ${maxMb} MB.`,
+    );
+  }
+}
+
 /**
  * Commit an already extracted & verified phone pack ZIP into IndexedDB.
  */
-export async function commitExtractedPhonePackZip(storage, extracted) {
+export async function commitExtractedPhonePackZip(storage, extracted, options = {}) {
+  const onProgress =
+    options && typeof options.onProgress === "function" ? options.onProgress : null;
   const importedAt = utcNowIso();
 
   const mediaRecords = extracted.mediaEntries.map((entry) => {
@@ -258,7 +278,21 @@ export async function commitExtractedPhonePackZip(storage, extracted) {
 
   let mediaLoadedCount = 0;
   if (mediaRecords.length > 0) {
-    mediaLoadedCount = await storage.putMediaBatch(mediaRecords);
+    let reportedMediaProgress = false;
+    if (onProgress) {
+      onProgress("saving_media", 0, mediaRecords.length);
+    }
+    mediaLoadedCount = await storage.putMediaBatch(mediaRecords, {
+      onProgress: (done, total) => {
+        reportedMediaProgress = true;
+        if (onProgress) {
+          onProgress("saving_media", done, total);
+        }
+      },
+    });
+    if (onProgress && !reportedMediaProgress) {
+      onProgress("saving_media", mediaLoadedCount, mediaRecords.length);
+    }
   }
 
   const clientStateRestored = await applyBundleClientState(
@@ -289,9 +323,16 @@ export async function commitExtractedPhonePackZip(storage, extracted) {
 /**
  * Read and validate a `.zip` file/buffer in memory without mutating IndexedDB.
  */
-export async function parseAndVerifyPhonePackZip(fileOrBuffer) {
+export async function parseAndVerifyPhonePackZip(fileOrBuffer, options = {}) {
   if (!fileOrBuffer) {
     throw new BackupError("Не е избран .zip пакет за импорт.");
+  }
+
+  assertZipFileSizeAllowed(fileOrBuffer);
+  const onProgress =
+    options && typeof options.onProgress === "function" ? options.onProgress : null;
+  if (onProgress) {
+    onProgress("extracting", 0, 0);
   }
 
   let arrayBuffer;
@@ -304,7 +345,7 @@ export async function parseAndVerifyPhonePackZip(fileOrBuffer) {
   }
 
   // Fail-closed: extract & verify everything BEFORE touching IndexedDB.
-  return extractPhonePackZip(arrayBuffer);
+  return extractPhonePackZip(arrayBuffer, options);
 }
 
 /**
@@ -313,10 +354,10 @@ export async function parseAndVerifyPhonePackZip(fileOrBuffer) {
  * Validates the ZIP archive, CRC-32 checksums, `wardrobe_bundle.json` SHA-256,
  * and every WebP image signature BEFORE modifying IndexedDB.
  */
-export async function importPhonePackZip(db, fileOrBuffer) {
+export async function importPhonePackZip(db, fileOrBuffer, options = {}) {
   const storage = db || dbApi;
-  const extracted = await parseAndVerifyPhonePackZip(fileOrBuffer);
-  return commitExtractedPhonePackZip(storage, extracted);
+  const extracted = await parseAndVerifyPhonePackZip(fileOrBuffer, options);
+  return commitExtractedPhonePackZip(storage, extracted, options);
 }
 
 function isZipMagicBytes(bytes) {
@@ -331,13 +372,29 @@ function isZipMagicBytes(bytes) {
 /**
  * Restore from either a Master Backup `.zip` or `.json` file (fail-closed).
  */
-export async function restoreMasterBackupFile(db, fileOrBuffer) {
+export async function restoreMasterBackupFile(db, fileOrBuffer, options = {}) {
   const storage = db || dbApi;
   if (!fileOrBuffer) {
     throw new BackupError("Не е избран backup файл (.zip или .json).");
   }
 
+  assertZipFileSizeAllowed(fileOrBuffer);
+  const onProgress =
+    options && typeof options.onProgress === "function" ? options.onProgress : null;
+
   const fileName = typeof fileOrBuffer.name === "string" ? fileOrBuffer.name.toLowerCase() : "";
+  if (fileName.endsWith(".zip")) {
+    const result = await importPhonePackZip(storage, fileOrBuffer, options);
+    return {
+      format: "zip",
+      itemCount: result.itemCount,
+      mediaLoadedCount: result.mediaLoadedCount,
+      missingMediaIds: result.missingMediaIds,
+      bundleSha256: result.computedSha256,
+      clientStateRestored: result.clientStateRestored,
+    };
+  }
+
   let rawBuffer;
   if (typeof fileOrBuffer.arrayBuffer === "function") {
     rawBuffer = await fileOrBuffer.arrayBuffer();
@@ -354,8 +411,8 @@ export async function restoreMasterBackupFile(db, fileOrBuffer) {
         ? new Uint8Array(rawBuffer)
         : new Uint8Array(rawBuffer.buffer, rawBuffer.byteOffset, rawBuffer.byteLength);
 
-  if (fileName.endsWith(".zip") || isZipMagicBytes(bytes)) {
-    const result = await importPhonePackZip(storage, bytes);
+  if (isZipMagicBytes(bytes)) {
+    const result = await importPhonePackZip(storage, bytes, options);
     return {
       format: "zip",
       itemCount: result.itemCount,
@@ -366,6 +423,9 @@ export async function restoreMasterBackupFile(db, fileOrBuffer) {
     };
   }
 
+  if (onProgress) {
+    onProgress("extracting", 0, 0);
+  }
   let jsonText;
   try {
     jsonText = new TextDecoder("utf-8", { fatal: true }).decode(bytes);

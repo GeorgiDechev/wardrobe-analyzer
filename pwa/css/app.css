@@ -12,10 +12,11 @@
 
   --text-primary: #f3f6fc;
   --text-secondary: #a5b4cf;
-  --text-muted: #7b8ba8;
+  --text-muted: #93a4c3;
 
   --accent-blue: #38bdf8;
   --accent-blue-bg: rgba(56, 189, 248, 0.14);
+  --toast-sticky-top: 68px;
 
   --state-gap: #f87171;
   --state-gap-bg: rgba(248, 113, 113, 0.16);
@@ -52,6 +53,10 @@ body {
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
   -webkit-tap-highlight-color: transparent;
+}
+
+body.modal-open {
+  overflow: hidden;
 }
 
 .hidden {
@@ -132,7 +137,7 @@ body {
 /* Toast */
 .toast {
   position: sticky;
-  top: 66px;
+  top: var(--toast-sticky-top, 68px);
   z-index: 25;
   margin: 8px 14px 0;
   padding: 12px 14px;
@@ -142,6 +147,11 @@ body {
   border: 1px solid var(--border-strong);
   background: var(--bg-surface-2);
   color: var(--text-primary);
+}
+
+body.demo-mode-on,
+.demo-banner:not(.hidden) ~ .toast {
+  --toast-sticky-top: 132px;
 }
 
 .toast-success {
@@ -462,9 +472,14 @@ body {
   transform: scale(0.98);
 }
 
-.btn:disabled {
+.btn:disabled,
+.btn.is-disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+.btn.is-disabled {
+  pointer-events: none;
 }
 
 .btn-primary {
@@ -542,7 +557,7 @@ body {
 
 .chip {
   flex-shrink: 0;
-  min-height: 40px;
+  min-height: var(--tap-min);
   padding: 6px 12px;
   border-radius: 999px;
   border: 1px solid var(--border-subtle);
@@ -875,11 +890,25 @@ body {
 
 .btn-zip-primary {
   min-height: 52px;
-  background: linear-gradient(135deg, #0284c7 0%, #0ea5e9 100%);
-  border-color: var(--accent-blue);
-  color: #f0f9ff;
+  background: linear-gradient(135deg, #38bdf8 0%, #0ea5e9 100%);
+  border-color: #7dd3fc;
+  color: #031525;
   font-size: 0.98rem;
   box-shadow: 0 4px 14px rgba(14, 165, 233, 0.25);
+}
+
+.zip-progress-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-color: var(--accent-blue);
+  background: rgba(56, 189, 248, 0.1);
+}
+
+.zip-progress-text {
+  font-size: 0.88rem;
+  font-weight: 700;
+  color: var(--text-primary);
 }
 
 .advanced-import-details {
@@ -973,6 +1002,7 @@ body {
   max-width: 540px;
   max-height: 90dvh;
   overflow-y: auto;
+  overscroll-behavior: contain;
   background: var(--bg-surface);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-lg);
