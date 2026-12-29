@@ -11,6 +11,14 @@
 import { evaluatePurchaseCandidate } from "../anti_impulse.js";
 import { formatEur } from "../engine.js";
 import {
+  STORE_CANDIDATE_ID,
+  STUDIO_THEME_META_KEY,
+  buildMannequinLayout,
+  buildTryOnOutfitsForCandidate,
+  normalizeStudioTheme,
+  swapGarmentInSlots,
+} from "../mannequin.js";
+import {
   SAVINGS_BUDGET_META_KEY,
   calculateYearFinancialSummary,
   normalizeSavingsBudgetState,
@@ -26,6 +34,10 @@ import {
   VALID_STYLES,
   utcNowIso,
 } from "../schema.js";
+import {
+  mountMannequinStage,
+  shareOrDownloadMannequinCard,
+} from "./mannequin_view.js";
 
 function escapeHtml(value) {
   return String(value)
@@ -76,21 +88,113 @@ function buildSimilarEntries(result) {
 
 export function renderAntiImpulseView(
   container,
-  { headerHtml = "", garments, targetProfile, draft, dbApi, actions },
+  { headerHtml = "", garments, targetProfile, laundryState = null, meta = {}, draft, dbApi, actions },
 ) {
   const activeObjectUrls = new Set();
+  let mountedTryOnMannequin = null;
+  let storePhotoBlob = null;
+  let storePhotoPreviewUrl = null;
+  let selectedTryOnIdx = 0;
+  let liveTryOnVariants = [];
+  let studioTheme = normalizeStudioTheme(meta && meta[STUDIO_THEME_META_KEY]);
   let disposed = false;
 
+  const destroyTryOnMannequin = () => {
+    if (mountedTryOnMannequin && typeof mountedTryOnMannequin.destroy === "function") {
+      mountedTryOnMannequin.destroy();
+    }
+    mountedTryOnMannequin = null;
+  };
+
   const revokeAllUrls = () => {
+    destroyTryOnMannequin();
     for (const url of activeObjectUrls) {
       URL.revokeObjectURL(url);
     }
     activeObjectUrls.clear();
   };
 
+  const clearStorePhoto = () => {
+    if (storePhotoPreviewUrl) {
+      URL.revokeObjectURL(storePhotoPreviewUrl);
+      storePhotoPreviewUrl = null;
+    }
+    storePhotoBlob = null;
+  };
+
   const cleanup = () => {
     disposed = true;
     revokeAllUrls();
+    clearStorePhoto();
+  };
+
+  const downscaleStorePhotoInRam = async (file) => {
+    if (!(file instanceof Blob) || file.size === 0) {
+      throw new Error("Невалидна снимка.");
+    }
+    let drawable = null;
+    let width = 0;
+    let height = 0;
+    let closeDrawable = () => {};
+    if (typeof globalThis.createImageBitmap === "function") {
+      const bitmap = await globalThis.createImageBitmap(file);
+      drawable = bitmap;
+      width = bitmap.width;
+      height = bitmap.height;
+      closeDrawable = () => {
+        if (typeof bitmap.close === "function") bitmap.close();
+      };
+    } else {
+      const tempUrl = URL.createObjectURL(file);
+      const img = await new Promise((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error("Неуспешно декодиране на снимката."));
+        el.src = tempUrl;
+      });
+      drawable = img;
+      width = img.naturalWidth || img.width;
+      height = img.naturalHeight || img.height;
+      closeDrawable = () => URL.revokeObjectURL(tempUrl);
+    }
+
+    try {
+      const maxSide = 1024;
+      const longEdge = Math.max(width, height);
+      const scale = longEdge > maxSide ? maxSide / longEdge : 1;
+      const targetW = Math.max(1, Math.round(width * scale));
+      const targetH = Math.max(1, Math.round(height * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) {
+        return file;
+      }
+      ctx.clearRect(0, 0, targetW, targetH);
+      ctx.drawImage(drawable, 0, 0, targetW, targetH);
+      const targetMime = file.type === "image/png" ? "image/png" : "image/webp";
+      const outBlob = await new Promise((resolve) => {
+        canvas.toBlob((blob) => resolve(blob || file), targetMime, 0.85);
+      });
+      return outBlob;
+    } finally {
+      closeDrawable();
+    }
+  };
+
+  const handleStudioThemeChange = async (nextTheme) => {
+    studioTheme = normalizeStudioTheme(nextTheme);
+    if (meta && typeof meta === "object") {
+      meta[STUDIO_THEME_META_KEY] = studioTheme;
+    }
+    if (dbApi && typeof dbApi.setMeta === "function") {
+      try {
+        await dbApi.setMeta(STUDIO_THEME_META_KEY, studioTheme);
+      } catch (err) {
+        console.warn("Failed to persist studio_theme preference:", err);
+      }
+    }
   };
 
   const currentDraft = {
@@ -275,6 +379,89 @@ export function renderAntiImpulseView(
         `
         : "";
 
+    const tryOnRes = buildTryOnOutfitsForCandidate(
+      {
+        id: STORE_CANDIDATE_ID,
+        category: currentDraft.category,
+        season: currentDraft.season,
+        color_primary: currentDraft.color_primary.trim(),
+        style: currentDraft.style,
+        isStoreCandidate: true,
+      },
+      garments,
+      laundryState,
+      { maxVariants: 3, nowIso: utcNowIso() },
+    );
+    liveTryOnVariants = tryOnRes.variants.map((v) => ({
+      ...v,
+      slots: v.slots.map((s) => ({ ...s })),
+      reasons: [...v.reasons],
+    }));
+    if (selectedTryOnIdx >= liveTryOnVariants.length) {
+      selectedTryOnIdx = 0;
+    }
+
+    const tryOnHtml =
+      liveTryOnVariants.length === 0
+        ? `
+          <section class="card action-stack">
+            <h3 class="section-title">Как стои с твоя гардероб (Проба на манекен)</h3>
+            <p class="section-hint">
+              ${escapeHtml(
+                tryOnRes.warnings[0] ||
+                  "Добави поне 1 чиста активна дреха, за да видиш проба на манекен.",
+              )}
+            </p>
+          </section>
+        `
+        : `
+          <section class="card action-stack">
+            <div class="section-header" style="margin-bottom: 0;">
+              <div>
+                <h3 class="section-title">Как стои с твоя гардероб (Проба на манекен)</h3>
+                <p class="section-hint">
+                  ${storePhotoBlob ? "Използва снимката от магазина (само в RAM)" : "Цветен силует на дрехата от магазина"} • ${liveTryOnVariants.length} комбинации
+                </p>
+              </div>
+              <span class="pill pill-blue" id="tryon-harmony-badge">${liveTryOnVariants[selectedTryOnIdx].harmony_pct}% цвят</span>
+            </div>
+
+            ${
+              liveTryOnVariants.length > 1
+                ? `
+                  <div class="tryon-variant-tabs" role="tablist" aria-label="Варианти за проба">
+                    ${liveTryOnVariants
+                      .map(
+                        (v, idx) => `
+                          <button
+                            type="button"
+                            role="tab"
+                            class="tryon-tab-btn ${idx === selectedTryOnIdx ? "active" : ""}"
+                            data-tryon-tab="${idx}"
+                            aria-selected="${idx === selectedTryOnIdx ? "true" : "false"}"
+                          >
+                            Визия #${idx + 1} (${v.harmony_pct}%)
+                          </button>
+                        `,
+                      )
+                      .join("")}
+                  </div>
+                `
+                : ""
+            }
+
+            <div id="tryon-mannequin-mount"></div>
+
+            <p class="section-hint" style="margin: 0; font-size: 0.78rem;">
+              Тапни върху твоите дрехи за смяна (Tap-to-Swap). Снимката от магазина не се записва в базата.
+            </p>
+
+            <button type="button" class="btn btn-full" id="tryon-share-btn">
+              Сподели картичка от пробата
+            </button>
+          </section>
+        `;
+
     return `
       <section class="verdict-banner ${verdictCssClass(result.verdict)}" role="status" aria-live="polite">
         <div class="verdict-head">
@@ -303,6 +490,7 @@ export function renderAntiImpulseView(
         ${addButtonHtml}
       </section>
 
+      ${tryOnHtml}
       ${cpwHtml}
       ${similarHtml}
     `;
@@ -393,6 +581,110 @@ export function renderAntiImpulseView(
           purchase_price_eur: safePrice,
           source: "anti_impulse",
         });
+      });
+    }
+
+    const mountActiveTryOn = () => {
+      destroyTryOnMannequin();
+      const mountEl = evalRoot.querySelector("#tryon-mannequin-mount");
+      const currentVariant = liveTryOnVariants[selectedTryOnIdx];
+      if (!mountEl || !currentVariant) return;
+
+      const extraBlobs = storePhotoBlob
+        ? new Map([[STORE_CANDIDATE_ID, storePhotoBlob]])
+        : null;
+
+      mountedTryOnMannequin = mountMannequinStage(mountEl, {
+        slots: currentVariant.slots,
+        studioTheme,
+        showOuterwear: true,
+        harmonyPct: currentVariant.harmony_pct,
+        interactiveSwap: true,
+        lockedGarmentIds: new Set([STORE_CANDIDATE_ID]),
+        garments,
+        laundryState,
+        includeLaundry: false,
+        dbApi,
+        extraBlobsById: extraBlobs,
+        onThemeChange: handleStudioThemeChange,
+        onSwapGarment: (slotKey, nextGarment) => {
+          const cur = liveTryOnVariants[selectedTryOnIdx];
+          if (!cur) return;
+          const swapped = swapGarmentInSlots(cur.slots, slotKey, nextGarment, utcNowIso());
+          liveTryOnVariants[selectedTryOnIdx] = {
+            ...cur,
+            slots: swapped.slots,
+            signature: swapped.signature,
+            harmony_pct: swapped.harmony_pct,
+            score_pct: swapped.score_pct,
+            reasons: swapped.reasons,
+          };
+          const badgeEl = evalRoot.querySelector("#tryon-harmony-badge");
+          if (badgeEl) badgeEl.textContent = `${swapped.harmony_pct}% цвят`;
+          const tabEl = evalRoot.querySelector(`[data-tryon-tab="${selectedTryOnIdx}"]`);
+          if (tabEl) tabEl.textContent = `Визия #${selectedTryOnIdx + 1} (${swapped.harmony_pct}%)`;
+          if (mountedTryOnMannequin) {
+            mountedTryOnMannequin.update({
+              slots: swapped.slots,
+              harmonyPct: swapped.harmony_pct,
+              studioTheme,
+              extraBlobsById: extraBlobs,
+            });
+          }
+        },
+      });
+    };
+
+    mountActiveTryOn();
+
+    evalRoot.querySelectorAll("[data-tryon-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.getAttribute("data-tryon-tab"));
+        if (!Number.isInteger(idx) || !liveTryOnVariants[idx]) return;
+        selectedTryOnIdx = idx;
+        evalRoot.querySelectorAll("[data-tryon-tab]").forEach((el) => {
+          const isCurrent = el === btn;
+          el.classList.toggle("active", isCurrent);
+          el.setAttribute("aria-selected", isCurrent ? "true" : "false");
+        });
+        const badgeEl = evalRoot.querySelector("#tryon-harmony-badge");
+        if (badgeEl) badgeEl.textContent = `${liveTryOnVariants[idx].harmony_pct}% цвят`;
+        mountActiveTryOn();
+      });
+    });
+
+    const shareBtn = evalRoot.querySelector("#tryon-share-btn");
+    if (shareBtn) {
+      shareBtn.addEventListener("click", async () => {
+        const variant = liveTryOnVariants[selectedTryOnIdx];
+        if (!variant || !mountedTryOnMannequin) return;
+        try {
+          const extraBlobs = storePhotoBlob
+            ? new Map([[STORE_CANDIDATE_ID, storePhotoBlob]])
+            : null;
+          const layout = buildMannequinLayout(variant.slots, {
+            showOuterwear: mountedTryOnMannequin.getShowOuterwear(),
+          });
+          const res = await shareOrDownloadMannequinCard({
+            layout,
+            dbApi,
+            extraBlobsById: extraBlobs,
+            studioTheme,
+            metaInfo: {
+              title: "Проба в магазина",
+              subtitle: `${CATEGORY_LABELS[currentDraft.category] || currentDraft.category} • ${currentDraft.color_primary}`,
+              harmonyPct: variant.harmony_pct,
+            },
+            filename: "wardrobe-store-tryon.png",
+          });
+          if (res.method === "shared") {
+            actions.showToast("Картичката от пробата е споделена!", "success");
+          } else if (res.method === "downloaded") {
+            actions.showToast("Картичката от пробата е свалена.", "success");
+          }
+        } catch (err) {
+          actions.showToast(`Грешка при споделяне: ${err.message}`, "error");
+        }
       });
     }
   };
@@ -512,6 +804,33 @@ export function renderAntiImpulseView(
             value="${escapeHtml(currentDraft.price_eur)}"
           >
         </label>
+
+        <div class="store-photo-bar">
+          <input
+            id="ai-store-photo-input"
+            type="file"
+            accept="image/*"
+            class="hidden"
+          >
+          <button type="button" class="btn btn-blue btn-full" id="ai-store-photo-btn">
+            📷 Снимай дрехата в магазина (само за проба)
+          </button>
+          <div id="ai-store-photo-preview-host">
+            ${
+              storePhotoPreviewUrl
+                ? `
+                  <div class="store-photo-preview-row">
+                    <img src="${escapeHtml(storePhotoPreviewUrl)}" alt="Снимка за проба" class="store-photo-preview-img">
+                    <span class="section-hint" style="margin: 0; flex: 1;">Само в RAM — не се пази в базата</span>
+                    <button type="button" class="btn btn-danger" id="ai-store-photo-clear-btn" style="padding: 6px 12px; font-size: 0.8rem;">
+                      Премахни
+                    </button>
+                  </div>
+                `
+                : ""
+            }
+          </div>
+        </div>
       </section>
 
       <div id="anti-impulse-result" class="action-stack">
@@ -586,6 +905,60 @@ export function renderAntiImpulseView(
       priceInput.addEventListener("input", (event) => {
         currentDraft.price_eur = event.target.value;
         syncDraft();
+        refreshEvaluationOnly();
+      });
+    }
+
+    const renderStorePhotoPreview = () => {
+      const host = container.querySelector("#ai-store-photo-preview-host");
+      if (!host) return;
+      host.innerHTML = storePhotoPreviewUrl
+        ? `
+          <div class="store-photo-preview-row">
+            <img src="${escapeHtml(storePhotoPreviewUrl)}" alt="Снимка за проба" class="store-photo-preview-img">
+            <span class="section-hint" style="margin: 0; flex: 1;">Само в RAM — не се пази в базата</span>
+            <button type="button" class="btn btn-danger" id="ai-store-photo-clear-btn" style="padding: 6px 12px; font-size: 0.8rem;">
+              Премахни
+            </button>
+          </div>
+        `
+        : "";
+      const clearBtn = host.querySelector("#ai-store-photo-clear-btn");
+      if (clearBtn) {
+        clearBtn.addEventListener("click", () => {
+          clearStorePhoto();
+          renderStorePhotoPreview();
+          refreshEvaluationOnly();
+        });
+      }
+    };
+
+    const storePhotoBtn = container.querySelector("#ai-store-photo-btn");
+    const storePhotoInput = container.querySelector("#ai-store-photo-input");
+    if (storePhotoBtn && storePhotoInput) {
+      storePhotoBtn.addEventListener("click", () => storePhotoInput.click());
+      storePhotoInput.addEventListener("change", async (event) => {
+        const file = event.target.files && event.target.files[0];
+        event.target.value = "";
+        if (!file) return;
+        try {
+          const ramBlob = await downscaleStorePhotoInRam(file);
+          if (disposed) return;
+          clearStorePhoto();
+          storePhotoBlob = ramBlob;
+          storePhotoPreviewUrl = URL.createObjectURL(ramBlob);
+          renderStorePhotoPreview();
+          refreshEvaluationOnly();
+        } catch (err) {
+          actions.showToast(`Неуспешно зареждане на снимка за проба: ${err.message}`, "error");
+        }
+      });
+    }
+    const existingClearBtn = container.querySelector("#ai-store-photo-clear-btn");
+    if (existingClearBtn) {
+      existingClearBtn.addEventListener("click", () => {
+        clearStorePhoto();
+        renderStorePhotoPreview();
         refreshEvaluationOnly();
       });
     }

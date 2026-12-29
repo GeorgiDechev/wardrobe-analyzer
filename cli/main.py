@@ -11,6 +11,13 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from cli.bg_remove import (
+    BgRemoveBatchReport,
+    BgRemoveError,
+    BgRemoveUnavailableError,
+    ensure_rembg_available,
+    process_media_file_remove_bg,
+)
 from cli.config import AppConfig, ConfigError, load_config, validate_provider_preflight
 from cli.db import WardrobeDB
 from cli.exporter import BundleError, export_wardrobe_bundle, merge_phone_backup
@@ -292,8 +299,105 @@ def _run_live_ingest(
     )
 
 
+def _run_remove_bg_pass(
+    *,
+    db: WardrobeDB,
+    media_webp_dir: Path,
+    originals_dir: Path,
+    model_name: str,
+    force: bool = False,
+    garment_id: str | None = None,
+    strict_missing_rembg: bool = True,
+    target_ids: set[str] | None = None,
+) -> BgRemoveBatchReport:
+    """Run optional local background removal over DB media records (idempotent, fail-closed)."""
+    if strict_missing_rembg:
+        ensure_rembg_available()
+
+    processed = 0
+    already_transparent = 0
+    skipped_low_quality = 0
+    missing_media = 0
+    failed = 0
+
+    if not db.db_path.is_file():
+        if garment_id is not None:
+            raise BgRemoveError(
+                f"Database not found at {db.db_path}; cannot look up --id {garment_id}"
+            )
+        return BgRemoveBatchReport(
+            processed=0,
+            already_transparent=0,
+            skipped_low_quality=0,
+            missing_media=0,
+            failed=0,
+            originals_dir=str(originals_dir),
+        )
+
+    if garment_id is not None:
+        item = db.get_by_id(garment_id)
+        if item is None:
+            raise BgRemoveError(f"Garment id not found in SQLite: {garment_id}")
+        items = [item]
+    else:
+        items = db.list_garments()
+
+    for item in items:
+        if target_ids is not None and item.id not in target_ids:
+            continue
+        if not item.image_rel_path.strip():
+            missing_media += 1
+            continue
+        webp_path = media_webp_dir / Path(item.image_rel_path).name
+        if not webp_path.is_file():
+            missing_media += 1
+            logger.warning(
+                "Skipping background removal; media WebP missing: id=%s expected=%s",
+                item.id,
+                webp_path,
+            )
+            continue
+
+        try:
+            status = process_media_file_remove_bg(
+                webp_path,
+                originals_dir,
+                force=force,
+                model_name=model_name,
+            )
+        except BgRemoveUnavailableError as exc:
+            if strict_missing_rembg:
+                raise
+            logger.warning("Background removal unavailable; preserving opaque WebP: %s", exc)
+            break
+        except (BgRemoveError, OSError, ValueError, RuntimeError) as exc:
+            failed += 1
+            logger.warning(
+                "Background removal failed for garment (preserving original WebP): id=%s err=%s",
+                item.id,
+                exc,
+            )
+            continue
+
+        if status == "processed":
+            processed += 1
+        elif status == "already_transparent":
+            already_transparent += 1
+        elif status == "skipped_low_quality":
+            skipped_low_quality += 1
+
+    return BgRemoveBatchReport(
+        processed=processed,
+        already_transparent=already_transparent,
+        skipped_low_quality=skipped_low_quality,
+        missing_media=missing_media,
+        failed=failed,
+        originals_dir=str(originals_dir),
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
-    """Build the CLI argument parser for ingest, export, and merge-backup."""
+    """Build the CLI argument parser for ingest, export, merge-backup, stats, and remove-bg."""
     parser = argparse.ArgumentParser(
         prog="python -m cli.main",
         description="Wardrobe Analyzer Layer A: Windows 11 Batch Data & Vision CLI",
@@ -336,6 +440,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Optional override for data root directory (default: data).",
+    )
+    ingest_parser.add_argument(
+        "--remove-bg",
+        action="store_true",
+        help="Optionally remove photo backgrounds locally after ingest (requires rembg).",
     )
 
     export_parser = subparsers.add_parser(
@@ -383,12 +492,40 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional override for target_profile.json path.",
     )
+    merge_parser.add_argument(
+        "--remove-bg",
+        action="store_true",
+        help="Optionally remove photo backgrounds locally after merge (requires rembg).",
+    )
 
     stats_parser = subparsers.add_parser(
         "stats",
         help="Print read-only JSON statistics from local SQLite without creating/mutating the DB.",
     )
     stats_parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help="Optional override for data root directory (default: data).",
+    )
+
+    remove_bg_parser = subparsers.add_parser(
+        "remove-bg",
+        help="Remove backgrounds locally from media_webp/<id>.webp (optional rembg).",
+    )
+    remove_bg_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-process images even if they already have a transparent background.",
+    )
+    remove_bg_parser.add_argument(
+        "--id",
+        dest="garment_id",
+        type=str,
+        default=None,
+        help="Process only a single garment by its 16-hex id.",
+    )
+    remove_bg_parser.add_argument(
         "--data-dir",
         type=Path,
         default=None,
@@ -413,6 +550,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     data_dir = args.data_dir.resolve() if getattr(args, "data_dir", None) else config.data_dir
     db_path = data_dir / "wardrobe.db"
     media_webp_dir = data_dir / "media_webp"
+    originals_dir = data_dir / "media_originals"
 
     try:
         if args.command == "ingest":
@@ -440,6 +578,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                     db_path=db_path,
                     retry_needs_review=bool(args.retry_needs_review),
                 )
+                if args.remove_bg or config.remove_bg_enabled:
+                    bg_report = _run_remove_bg_pass(
+                        db=WardrobeDB(db_path),
+                        media_webp_dir=media_webp_dir,
+                        originals_dir=originals_dir,
+                        model_name=config.remove_bg_model,
+                        force=False,
+                        strict_missing_rembg=False,
+                    )
+                    logger.info("Post-ingest background removal summary: %s", asdict(bg_report))
             print(json.dumps(asdict(report), indent=2, sort_keys=True))
             return 0
 
@@ -491,6 +639,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 target_profile_path=target_profile_path,
                 media_webp_dir=media_webp_dir,
             )
+            if args.remove_bg or config.remove_bg_enabled:
+                bg_report = _run_remove_bg_pass(
+                    db=db,
+                    media_webp_dir=media_webp_dir,
+                    originals_dir=originals_dir,
+                    model_name=config.remove_bg_model,
+                    force=False,
+                    strict_missing_rembg=False,
+                )
+                logger.info("Post-merge background removal summary: %s", asdict(bg_report))
             print(
                 json.dumps(
                     {
@@ -519,7 +677,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(report, indent=2, sort_keys=True))
             return 0
 
-    except (ConfigError, VisionProviderError, BundleError, sqlite3.Error, OSError) as exc:
+        if args.command == "remove-bg":
+            db = WardrobeDB(db_path)
+            bg_report = _run_remove_bg_pass(
+                db=db,
+                media_webp_dir=media_webp_dir,
+                originals_dir=originals_dir,
+                model_name=config.remove_bg_model,
+                force=bool(args.force),
+                garment_id=args.garment_id,
+                strict_missing_rembg=True,
+            )
+            print(json.dumps(asdict(bg_report), indent=2, sort_keys=True))
+            return 0
+
+    except (
+        BgRemoveError,
+        ConfigError,
+        VisionProviderError,
+        BundleError,
+        sqlite3.Error,
+        OSError,
+    ) as exc:
         logger.error("Command '%s' failed: %s", args.command, exc)
         return 1
 

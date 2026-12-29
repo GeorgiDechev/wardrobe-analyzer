@@ -14,6 +14,8 @@ param(
 
     [switch]$DryRun,
 
+    [switch]$RemoveBg,
+
     [switch]$VerboseLog
 )
 
@@ -41,6 +43,9 @@ try {
     }
     if ($DryRun) {
         $CliArgs += "--dry-run"
+    }
+    if ($RemoveBg) {
+        $CliArgs += "--remove-bg"
     }
 
     Write-Host "[wardrobe-analyzer] Running ingest: $PythonExe $($CliArgs -join ' ')" -ForegroundColor Cyan
