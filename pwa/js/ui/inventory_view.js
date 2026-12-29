@@ -224,6 +224,7 @@ export function renderInventoryView(
     const outfitCleanup = renderOutfitView(container, {
       headerHtml: segmentedHtml,
       garments,
+      meta,
       laundryState: normLaundry,
       savedOutfits,
       outfitDraft,

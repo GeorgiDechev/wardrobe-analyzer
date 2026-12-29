@@ -19,6 +19,7 @@ DEFAULT_CLOUD_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_CLOUD_MODEL = "gemini-2.5-flash"
 DEFAULT_VISION_TIMEOUT_SECONDS = 30.0
 DEFAULT_LOCAL_VISION_TIMEOUT_SECONDS = 120.0
+DEFAULT_REMOVE_BG_MODEL = "isnet-general-use"
 
 
 class ConfigError(ValueError):
@@ -47,6 +48,8 @@ class AppConfig:
     local_vision_timeout_seconds: float = DEFAULT_LOCAL_VISION_TIMEOUT_SECONDS
     image_max_side_px: int = 1024
     image_webp_quality: int = 80
+    remove_bg_enabled: bool = False
+    remove_bg_model: str = DEFAULT_REMOVE_BG_MODEL
 
 
 def _resolve_path(project_root: Path, raw_value: str) -> Path:
@@ -66,6 +69,21 @@ def _parse_float(env_name: str, default: float) -> float:
         return float(raw.strip())
     except ValueError as exc:
         raise ConfigError(f"Environment variable {env_name} must be a number, got {raw!r}") from exc
+
+
+def _parse_bool(env_name: str, default: bool) -> bool:
+    """Parse a boolean environment variable with a clear ConfigError on invalid values."""
+    raw = os.getenv(env_name)
+    if raw is None or not raw.strip():
+        return default
+    normalized = raw.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ConfigError(
+        f"Environment variable {env_name} must be a boolean (true/false), got {raw!r}"
+    )
 
 
 def _parse_positive_finite_float(env_names: tuple[str, ...], default: float) -> float:
@@ -165,6 +183,11 @@ def load_config(
         vision_timeout_seconds=timeout_seconds,
         vision_min_confidence=min_confidence,
         local_vision_timeout_seconds=local_timeout_seconds,
+        remove_bg_enabled=_parse_bool("REMOVE_BG_ENABLED", False),
+        remove_bg_model=(
+            os.getenv("REMOVE_BG_MODEL", DEFAULT_REMOVE_BG_MODEL).strip()
+            or DEFAULT_REMOVE_BG_MODEL
+        ),
     )
 
 

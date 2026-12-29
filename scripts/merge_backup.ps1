@@ -15,6 +15,8 @@ param(
 
     [string]$TargetProfile = "",
 
+    [switch]$RemoveBg,
+
     [switch]$VerboseLog
 )
 
@@ -41,6 +43,9 @@ try {
     $CliArgs += @("merge-backup", "--backup", $ResolvedBackupPath, "--data-dir", $DataDir)
     if ($TargetProfile -and $TargetProfile.Trim().Length -gt 0) {
         $CliArgs += @("--target-profile", $TargetProfile.Trim())
+    }
+    if ($RemoveBg) {
+        $CliArgs += "--remove-bg"
     }
 
     Write-Host "[wardrobe-analyzer] Merging phone Master Backup: $ResolvedBackupPath" -ForegroundColor Cyan
